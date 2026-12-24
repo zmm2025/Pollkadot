@@ -23,7 +23,7 @@ fn fail_with(what: str) -> bool needs { std.sys.Stdio } {
 fn run(cmd: str, src: str, dst: str) needs { std.sys.Fs, std.tasks.Tasks, native.fft.Libm } fails { std.sys.IoError, native.io.Bad } {
     let r: native.io.Reader = native.io.Reader.open(src)?
     let w: native.io.Writer = native.io.Writer.new()
-    if cmd == "cartogram" { native.carto.run(mut r, mut w)? } else if cmd == "circles" { native.circles.run(mut r, mut w)? } else if cmd == "dct" { dct_probe(mut r, mut w)? } else { fail native.io.Bad { what: "unknown command $cmd" } }
+    if cmd == "cartogram" { native.carto.run(mut r, mut w)? } else if cmd == "circles" { native.circles.run(mut r, mut w)? } else if cmd == "dpmask" { native.simplify.run(mut r, mut w)? } else if cmd == "dct" { dct_probe(mut r, mut w)? } else { fail native.io.Bad { what: "unknown command $cmd" } }
     w.save(dst)?
 }
 

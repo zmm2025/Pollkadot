@@ -51,6 +51,10 @@ pub fn Reader.f32s(mut r: Reader) -> Vec<f32> fails { Bad } {
     out
 }
 
+/// Skips a block of f32 and returns (its first byte in data, its count), for callers that can
+/// decode a large block in parallel.
+pub fn Reader.f32_block(mut r: Reader) -> (u64, u64) fails { Bad } { r.block(F32, 4)? }
+
 pub fn Reader.i64s(mut r: Reader) -> Vec<i64> fails { Bad } {
     let (start, n) = r.block(I64, 8)?
     let out: Vec<i64> = Vec.with_capacity<i64>(n)

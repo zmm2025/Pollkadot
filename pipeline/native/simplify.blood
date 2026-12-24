@@ -1,0 +1,219 @@
+/// Douglas-Peucker line simplification, the counterpart of dp_mask() in simplify.py.
+///
+/// Every comparison is done in the precision numpy would use for that array: f32 for the saved
+/// cartograms, f64 for the base map. The original picks the first of equally far points, and
+/// distances from a point come from hypot, which for f32 is a square root taken in f64.
+namespace native.simplify
+
+@derive(Copy)
+struct Span { a: u32, b: u32 }
+
+/// The arcs of one chunk with x and y apart.
+struct Work {
+    xs: Vec<f32>
+    ys: Vec<f32>
+    xd: Vec<f64>
+    yd: Vec<f64>
+    todo: Vec<Span>
+}
+
+/// A run of arcs and the points they cover, with one flag per point.
+struct Part {
+    from: u64
+    to: u64
+    keep: Vec<u8>
+}
+
+/// Input: arc offsets, [tolerance], f64 maps, f32 maps (each a list of whole maps one after
+/// another, x and y interleaved). Output: one flag per vertex, set if any map keeps it.
+pub fn run(mut r: native.io.Reader, mut out: native.io.Writer) needs { std.tasks.Tasks } fails { native.io.Bad } {
+    let offs: Vec<u64> = r.u64s()?
+    let tol: Vec<f64> = r.f64s()?
+    let wide: Vec<f64> = r.f64s()?
+    let (start, narrow) = r.f32_block()?
+    if offs.is_empty() || tol.len() != 1 { fail native.io.Bad { what: "no arcs or no tolerance" } }
+    let n: u64 = offs[offs.len() - 1]
+    if n == 0 || wide.len() % (2 * n) != 0 || narrow % (2 * n) != 0 { fail native.io.Bad { what: "maps and arcs don't match" } }
+    for k in 1..offs.len() { if offs[k] < offs[k - 1] + 2 { fail native.io.Bad { what: "an arc has fewer than two points" } } }
+    let parts: Vec<Part> = []
+    let k: u64 = 0
+    while k + 1 < offs.len() {
+        let from: u64 = k
+        while k + 1 < offs.len() && offs[k] - offs[from] < 4096 { k += 1 }
+        parts.push(Part { from, to: k, keep: Vec.filled<u8>(offs[k] - offs[from], 0) })
+    }
+    let t: f64 = tol[0]
+    let raw: [u8] = r.data[start..start + narrow * 4]
+    std.tasks.par_for_chunks_mut(mut parts, 1) { _i, mut p => p[0].mark(offs, wide, raw, n, t) }
+    let all: Vec<u8> = Vec.with_capacity<u8>(n)
+    for p in parts { for f in p.keep { all.push(f) } }
+    out.u8s(all)
+}
+
+fn Part.mark(mut p: Part, offs: [u64], wide: [f64], narrow: [u8], n: u64, tol: f64) {
+    let w: Work = Work { xs: [], ys: [], xd: [], yd: [], todo: [] }
+    let base: u64 = offs[p.from]
+    for v in 0..narrow.len() / (8 * n) {
+        for k in p.from..p.to {
+            let map: [u8] = narrow[8 * (v * n + offs[k])..8 * (v * n + offs[k + 1])]
+            w.arc_f32(map, tol.to_f32(), mut p.keep[offs[k] - base..offs[k + 1] - base])
+        }
+    }
+    for v in 0..wide.len() / (2 * n) {
+        for k in p.from..p.to {
+            let map: [f64] = wide[2 * (v * n + offs[k])..2 * (v * n + offs[k + 1])]
+            w.arc_f64(map, tol, mut p.keep[offs[k] - base..offs[k + 1] - base])
+        }
+    }
+}
+
+/// v holds the points as little-endian f32 pairs.
+fn Work.arc_f32(mut w: Work, v: [u8], tol: f32, mut keep: [u8]) {
+    let n: u64 = keep.len()
+    keep[0] = 1
+    keep[n - 1] = 1
+    if n <= 2 { return }
+    w.xs.clear()
+    w.ys.clear()
+    for i in 0..n {
+        let p: u64 = std.bytes.load_u64_le(v, 8 * i)
+        w.xs.push(std.f32.from_bits((p & 0xffff_ffff).to_u32()))
+        w.ys.push(std.f32.from_bits((p >> 32).to_u32()))
+    }
+    let x: [f32] = w.xs
+    let y: [f32] = w.ys
+    w.todo.clear()
+    let last: u32 = (n - 1).to_u32()
+    if near_f32(x[0], x[n - 1]) && near_f32(y[0], y[n - 1]) {
+        // a closed ring is split at the point farthest from its start
+        let (m, _d) = far_f32(x, y, 0, n, x[0], y[0])
+        keep[m] = 1
+        w.todo.push(Span { a: 0, b: m.to_u32() })
+        w.todo.push(Span { a: m.to_u32(), b: last })
+    } else { w.todo.push(Span { a: 0, b: last }) }
+    while !w.todo.is_empty() {
+        let s: Span = w.todo[w.todo.len() - 1]
+        w.todo.truncate(w.todo.len() - 1)
+        if s.b < s.a + 2 { continue }
+        let a: u64 = s.a.to_u64()
+        let b: u64 = s.b.to_u64()
+        let dx: f32 = x[b] - x[a]
+        let dy: f32 = y[b] - y[a]
+        let len: f32 = hypot_f32(dx, dy)
+        let (m, d) = if len == 0.0 { far_f32(x, y, a + 1, b, x[a], y[a]) } else { off_f32(x, y, a + 1, b, x[a], y[a], dx, dy, len) }
+        if d > tol {
+            keep[m] = 1
+            w.todo.push(Span { a: s.a, b: m.to_u32() })
+            w.todo.push(Span { a: m.to_u32(), b: s.b })
+        }
+    }
+}
+
+fn Work.arc_f64(mut w: Work, v: [f64], tol: f64, mut keep: [u8]) {
+    let n: u64 = keep.len()
+    keep[0] = 1
+    keep[n - 1] = 1
+    if n <= 2 { return }
+    w.xd.clear()
+    w.yd.clear()
+    for i in 0..n { w.xd.push(v[2 * i]); w.yd.push(v[2 * i + 1]) }
+    let x: [f64] = w.xd
+    let y: [f64] = w.yd
+    w.todo.clear()
+    let last: u32 = (n - 1).to_u32()
+    if near_f64(x[0], x[n - 1]) && near_f64(y[0], y[n - 1]) {
+        let (m, _d) = far_f64(x, y, 0, n, x[0], y[0])
+        keep[m] = 1
+        w.todo.push(Span { a: 0, b: m.to_u32() })
+        w.todo.push(Span { a: m.to_u32(), b: last })
+    } else { w.todo.push(Span { a: 0, b: last }) }
+    while !w.todo.is_empty() {
+        let s: Span = w.todo[w.todo.len() - 1]
+        w.todo.truncate(w.todo.len() - 1)
+        if s.b < s.a + 2 { continue }
+        let a: u64 = s.a.to_u64()
+        let b: u64 = s.b.to_u64()
+        let dx: f64 = x[b] - x[a]
+        let dy: f64 = y[b] - y[a]
+        let len: f64 = (dx * dx + dy * dy).sqrt()
+        let (m, d) = if len == 0.0 { far_f64(x, y, a + 1, b, x[a], y[a]) } else { off_f64(x, y, a + 1, b, x[a], y[a], dx, dy, len) }
+        if d > tol {
+            keep[m] = 1
+            w.todo.push(Span { a: s.a, b: m.to_u32() })
+            w.todo.push(Span { a: m.to_u32(), b: s.b })
+        }
+    }
+}
+
+/// numpy's isclose with its default tolerances, which it converts to the array's own type.
+fn near_f32(a: f32, b: f32) -> bool { (a - b).abs() <= 1e-8f32 + 1e-5f32 * b.abs() }
+fn near_f64(a: f64, b: f64) -> bool { (a - b).abs() <= 1e-8 + 1e-5 * b.abs() }
+
+@inline(always)
+fn hypot_f32(x: f32, y: f32) -> f32 {
+    let a: f64 = x.to_f64()
+    let b: f64 = y.to_f64()
+    (a * a + b * b).sqrt().to_f32()
+}
+
+/// The first point of from..to that is farthest from (x0, y0), and its distance.
+fn far_f32(x: [f32], y: [f32], from: u64, to: u64, x0: f32, y0: f32) -> (u64, f32) {
+    let (best, at) = (-1.0f32, from)
+    for i in from..to {
+        let d: f32 = hypot_f32(x[i] - x0, y[i] - y0)
+        if d > best { best = d; at = i }
+    }
+    (at, best)
+}
+
+fn far_f64(x: [f64], y: [f64], from: u64, to: u64, x0: f64, y0: f64) -> (u64, f64) {
+    let (best, at) = (-1.0f64, from)
+    for i in from..to {
+        let dx: f64 = x[i] - x0
+        let dy: f64 = y[i] - y0
+        let d: f64 = (dx * dx + dy * dy).sqrt()
+        if d > best { best = d; at = i }
+    }
+    (at, best)
+}
+
+/// The first point of from..to that is farthest from the line through (x0, y0) along (dx, dy).
+///
+/// Dividing by the line's length keeps the order of the distances but can make two of them
+/// equal, so the search has to compare the divided values.
+fn off_f32(x: [f32], y: [f32], from: u64, to: u64, x0: f32, y0: f32, dx: f32, dy: f32, len: f32) -> (u64, f32) {
+    let (best, at) = (-1.0f32, from)
+    let i: u64 = from
+    if to - from >= 16 {
+        let top: simd<f32, 8> = std.simd.f32x8.splat(-1.0)
+        let (vx, vy) = (std.simd.f32x8.splat(x0), std.simd.f32x8.splat(y0))
+        let (vdx, vdy, vl) = (std.simd.f32x8.splat(dx), std.simd.f32x8.splat(dy), std.simd.f32x8.splat(len))
+        while i + 8 <= to {
+            let d: simd<f32, 8> = std.simd.f32x8.abs(vdx * (std.simd.f32x8.load_slice(y, i) - vy) - vdy * (std.simd.f32x8.load_slice(x, i) - vx)) / vl
+            top = std.simd.f32x8.max(top, d)
+            i += 8
+        }
+        // the farthest of the whole blocks, then its first place
+        best = top.reduce_max()
+        let k: u64 = from
+        while k < i {
+            if (dx * (y[k] - y0) - dy * (x[k] - x0)).abs() / len == best { at = k; break }
+            k += 1
+        }
+    }
+    while i < to {
+        let d: f32 = (dx * (y[i] - y0) - dy * (x[i] - x0)).abs() / len
+        if d > best { best = d; at = i }
+        i += 1
+    }
+    (at, best)
+}
+
+fn off_f64(x: [f64], y: [f64], from: u64, to: u64, x0: f64, y0: f64, dx: f64, dy: f64, len: f64) -> (u64, f64) {
+    let (best, at) = (-1.0f64, from)
+    for i in from..to {
+        let d: f64 = (dx * (y[i] - y0) - dy * (x[i] - x0)).abs() / len
+        if d > best { best = d; at = i }
+    }
+    (at, best)
+}

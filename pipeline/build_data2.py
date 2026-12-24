@@ -1,8 +1,9 @@
 """Build the multi-file site: site2/index.html, site2/data/core.bin, site2/data/v/*.bin, site2/data/c/*.bin"""
-import pickle, csv, json, gzip, base64, os, glob, sys
+import pickle, csv, json, gzip, base64, os, glob, sys, functools
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 sys.path.insert(0, 'pipeline/cartogram')
-from simplify import dp_mask
+from simplify import dp_keep
 
 W = 'build'; OUT = 'site'
 os.makedirs(f'{OUT}/data/v', exist_ok=True); os.makedirs(f'{OUT}/data/c', exist_ok=True)
@@ -13,32 +14,33 @@ old = json.loads(gzip.decompress(base64.b64decode(open('build/payload.b64').read
 files = sorted(glob.glob('data/cartograms/contig_*.npz'))
 _b = np.load('data/cartograms/base.npz'); base_offs = _b['base_offs']; base = _b['base_xy']
 variants = {'geo': base}; meta = {}
+@functools.cache
 def popw(metric, key):
     path = f'data/weights/pop/pop_{key}.csv' if metric == 'pop' else f'data/weights/w/{metric}_{key}.csv'
     d = {r['fips']: float(r['pop']) for r in csv.DictReader(open(path))}; return np.array([d.get(f, 0.0) for f in ids])
-for f in files:
+def load_map(f):
+    with np.load(f) as z: return z['xy'], z['err']
+pool = ThreadPoolExecutor()   # zlib works outside Python's global lock
+for f, (xy, err) in zip(files, pool.map(load_map, files)):
     name = os.path.basename(f)[:-4]; method, metric, key = name.split('_', 2)
-    z = np.load(f)
-    variants[name] = z['xy']
-    e = z['err'].astype(float); w = popw(metric, key); w = w/w.sum()
+    variants[name] = xy
+    e = err.astype(float); w = popw(metric, key); w = w/w.sum()
     meta[name] = dict(method=method, metric=metric, key=key, wm=float(np.sum(w*np.abs(e))), w10=float(np.sum(w*(np.abs(e) < .10))))
     if method == 'soft':   # how far a softened map is from true population areas (by design)
         P = popw('pop', key); A = None
         meta[name]['note'] = 'not exact by design'
 print(len(variants), 'shared variants')
-narcs = len(base_offs)-1; TOL = 0.12
-masks = []
-for k in range(narcs):
-    s, e = base_offs[k], base_offs[k+1]; m = np.zeros(e-s, bool)
-    for v in variants.values(): m |= dp_mask(v[s:e], TOL)
-    masks.append(m)
-keep = np.concatenate(masks); new_offs = np.concatenate([[0], np.cumsum([m.sum() for m in masks])])
+TOL = 0.12
+keep = dp_keep(base_offs, list(variants.values()), TOL); new_offs = np.concatenate([[0], np.cumsum(keep)])[base_offs]
 circles = {os.path.basename(f)[5:-4]: np.load(f) for f in sorted(glob.glob('data/circles/circ_*.npy'))}
 allxy = np.concatenate([v[keep] for v in variants.values()] +
                        [np.stack([c[0]-c[2], c[1]-c[2]], 1) for c in circles.values()] + [np.stack([c[0]+c[2], c[1]+c[2]], 1) for c in circles.values()])
 x0, y0 = allxy.min(0) - 1; x1, y1 = allxy.max(0) + 1
 Q = int(32000/max(x1-x0, y1-y0)); NP = int(keep.sum()); print('points', NP, 'Q', Q)
-def put(path, raw): open(path, 'wb').write(gzip.compress(raw, 9, mtime=0))
+writes = []
+def write(path, raw):
+    with open(path, 'wb') as f: f.write(gzip.compress(raw, 9, mtime=0))
+def put(path, raw): writes.append(pool.submit(write, path, raw))
 V = {}
 for name, v in variants.items():
     q = np.round((v[keep] - [x0, y0])*Q).astype(np.int64); d = np.diff(np.vstack([[0, 0], q]), axis=0); assert np.abs(d).max() < 32767
@@ -129,5 +131,6 @@ for r in csv.DictReader(open('data/places/places.csv', encoding='utf-8')):
     places.setdefault(r['fips'], []).append([r['name'], int(r['pop'])] + ([1] if r['part'] == '1' else []))
 put(f'{OUT}/data/places.bin', json.dumps(dict(county=[places.get(f, []) for f in ids],
     state={s: v for s, v in places.items() if len(s) == 2}), separators=(',', ':'), ensure_ascii=False).encode())
+for w in writes: w.result()
 tot = sum(os.path.getsize(p) for p in glob.glob(f'{OUT}/**/*', recursive=True) if os.path.isfile(p))
 print('variants', len(V), 'core KB', os.path.getsize(f'{OUT}/data/core.bin')//1024, 'total MB', round(tot/1e6, 1))

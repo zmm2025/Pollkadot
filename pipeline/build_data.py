@@ -3,7 +3,7 @@ usage: build_data.py  (paths fixed below)"""
 import pickle, csv, json, gzip, base64, collections, os, sys
 import numpy as np
 sys.path.insert(0, 'pipeline/cartogram')
-from simplify import dp_mask
+from simplify import dp_keep
 
 W = 'build'; DATA = 'data'; os.makedirs(W, exist_ok=True)
 YEARS = list(range(2000, 2027, 2))
@@ -30,13 +30,8 @@ for y in YEARS:
                         within10=float(np.mean(np.abs(e) < .10)), popWithin10=float(np.sum(w*(np.abs(e) < .10))))
 narcs = len(base_offs)-1
 TOL = 0.12
-keep_masks = []
-for k in range(narcs):
-    s, e = base_offs[k], base_offs[k+1]; m = np.zeros(e-s, bool)
-    for v in variants.values(): m |= dp_mask(v[s:e], TOL)
-    keep_masks.append(m)
-keep = np.concatenate(keep_masks)
-new_offs = np.concatenate([[0], np.cumsum([m.sum() for m in keep_masks])])
+keep = dp_keep(base_offs, list(variants.values()), TOL)
+new_offs = np.concatenate([[0], np.cumsum(keep)])[base_offs]
 allxy = np.concatenate([v[keep] for v in variants.values()])
 x0, y0 = allxy.min(0) - 1; x1, y1 = allxy.max(0) + 1
 Q = int(32000/max(x1-x0, y1-y0))
