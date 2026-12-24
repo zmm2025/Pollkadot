@@ -44,12 +44,15 @@ struct Work {
     /// Pushes per circle, then where each circle's pushes start in sorted.
     count: Vec<u32>
     sorted: Vec<Push>
+    /// Circles whose pushes the groups alone don't put in order, and every circle in those pushes.
+    unsure: Vec<u32>
+    wanted: Vec<bool>
     tree: native.kdtree.Tree
 }
 
 pub fn Layout.settle(mut l: Layout, hx: [f64], hy: [f64], iters: u64, pull: f64) {
     let n: u64 = l.r.len()
-    let w: Work = Work { small: [], mixed: [], big: [], atx: [], aty: [], mass: [], mx: Vec.filled<f64>(n, 0.0), my: Vec.filled<f64>(n, 0.0), pushes: [], count: [], sorted: [], tree: native.kdtree.Tree.new() }
+    let w: Work = Work { small: [], mixed: [], big: [], atx: [], aty: [], mass: [], mx: Vec.filled<f64>(n, 0.0), my: Vec.filled<f64>(n, 0.0), pushes: [], count: [], sorted: [], unsure: [], wanted: [], tree: native.kdtree.Tree.new() }
     let most: f64 = 0.0
     for r in l.r {
         let m: f64 = if r > 1e-6 { r } else { 1e-6 }
@@ -147,14 +150,7 @@ fn Work.total(mut w: Work, l: Layout, far: f64) {
     let n: u64 = l.r.len()
     w.count.clear()
     for _ in 0..n + 2 { w.count.push(0) }
-    let most: u32 = 0
-    for p in w.pushes {
-        let k: u32 = w.count[p.on.to_u64() + 2] + 1
-        w.count[p.on.to_u64() + 2] = k
-        most = std.num.max(most, k)
-    }
-    // two numbers add up the same in either order, so the tree only matters from three on
-    if most > 2 { w.tree.build(l.x, l.y, far) }
+    for p in w.pushes { w.count[p.on.to_u64() + 2] = w.count[p.on.to_u64() + 2] + 1 }
     for i in 2..n + 2 { w.count[i] = w.count[i] + w.count[i - 1] }
     while w.sorted.len() < w.pushes.len() { w.sorted.push(Push { on: 0, x: 0.0, y: 0.0, key: 0 }) }
     for p in w.pushes {
@@ -162,14 +158,51 @@ fn Work.total(mut w: Work, l: Layout, far: f64) {
         w.sorted[at.to_u64()] = p
         w.count[p.on.to_u64() + 1] = at + 1
     }
+
+    // the circles whose pushes need the tree to be put in order
+    w.unsure.clear()
     for i in 0..n {
         let from: u64 = w.count[i].to_u64()
         let to: u64 = w.count[i + 1].to_u64()
-        if to - from > 2 { order(w.tree, mut w.sorted[from..to]) }
+        if to - from > 2 && !group(mut w.sorted[from..to]) { w.unsure.push(i.to_u32()) }
+    }
+    if !w.unsure.is_empty() {
+        w.wanted.clear()
+        for _ in 0..n { w.wanted.push(false) }
+        for i in w.unsure {
+            for p in w.sorted[w.count[i.to_u64()].to_u64()..w.count[i.to_u64() + 1].to_u64()] {
+                w.wanted[p.key >> 16 & 0xffff] = true
+                w.wanted[p.key & 0xffff] = true
+            }
+        }
+        w.tree.build(l.x, l.y, far, w.wanted)
+        for i in w.unsure { order(w.tree, mut w.sorted[w.count[i.to_u64()].to_u64()..w.count[i.to_u64() + 1].to_u64()]) }
+    }
+
+    for i in 0..n {
         let (sx, sy) = (0.0f64, 0.0f64)
-        for p in w.sorted[from..to] { sx += p.x; sy += p.y }
+        for p in w.sorted[w.count[i].to_u64()..w.count[i + 1].to_u64()] { sx += p.x; sy += p.y }
         w.mx[i] = sx
         w.my[i] = sy
+    }
+}
+
+/// Puts one circle's pushes in order of their groups. Returns whether that settles the sum:
+/// every group has one push, except that the first may have two, which add up the same both ways.
+fn group(mut v: [Push]) -> bool {
+    sort(mut v, 62)
+    for k in 2..v.len() { if v[k].key >> 62 == v[k - 1].key >> 62 { return false } }
+    true
+}
+
+/// Sorts a few pushes by the bits of key from `low` up.
+@inline(always)
+fn sort(mut v: [Push], low: u64) {
+    for a in 1..v.len() {
+        let p: Push = v[a]
+        let b: u64 = a
+        while b > 0 && v[b - 1].key >> low > p.key >> low { v[b] = v[b - 1]; b -= 1 }
+        v[b] = p
     }
 }
 
@@ -183,12 +216,7 @@ fn order(t: native.kdtree.Tree, mut v: [Push]) {
         // a ball pair comes in the order of its big circle, then of its other circle in the tree
         v[k].key = g << 62 | (if g & 1 == 0 { t.rank(i, j) } else { i.to_u64() << 16 | t.place[j.to_u64()].to_u64() })
     }
-    for a in 1..v.len() {
-        let p: Push = v[a]
-        let b: u64 = a
-        while b > 0 && v[b - 1].key > p.key { v[b] = v[b - 1]; b -= 1 }
-        v[b] = p
-    }
+    sort(mut v, 0)
 }
 
 /// Lists every pair within touching distance plus slack.
@@ -204,13 +232,14 @@ fn list_pairs(l: Layout, slack: f64, mut w: Work) {
     let big: Vec<bool> = []
     for r in l.r { big.push(r > l.usual) }
 
-    // ordinary circles: a grid of cells no smaller than their largest reach
-    let cell: f64 = std.f64.max(2.0 * l.usual + slack, 1e-3)
     let (x0, y0, x1, y1) = (l.x[0], l.y[0], l.x[0], l.y[0])
     for v in l.x { x0 = std.f64.min(x0, v); x1 = std.f64.max(x1, v) }
     for v in l.y { y0 = std.f64.min(y0, v); y1 = std.f64.max(y1, v) }
-    let gw: u64 = std.num.min(((x1 - x0) / cell).to_u64() + 1, 1024)
-    let gh: u64 = std.num.min(((y1 - y0) / cell).to_u64() + 1, 1024)
+    // ordinary circles: a grid of cells half as wide as their largest reach, unless that makes far
+    // more cells than circles
+    let cell: f64 = std.f64.max(std.f64.max(l.usual + 0.5 * slack, 1e-3), ((x1 - x0) * (y1 - y0) / (8.0 * n.to_f64())).sqrt())
+    let gw: u64 = ((x1 - x0) / cell).to_u64() + 1
+    let gh: u64 = ((y1 - y0) / cell).to_u64() + 1
     let head: Vec<u32> = Vec.filled<u32>(gw * gh + 2, 0)
     let at: Vec<u32> = []
     for i in 0..n {
@@ -220,54 +249,68 @@ fn list_pairs(l: Layout, slack: f64, mut w: Work) {
         if !big[i] { head[cy * gw + cx + 2] = head[cy * gw + cx + 2] + 1 }
     }
     for c in 2..head.len() { head[c] = head[c] + head[c - 1] }
-    let items: Vec<u32> = Vec.filled<u32>(n, 0)
+    // the circles in the order of their cells
+    let (gx, gy, gr) = (Vec.filled<f64>(n + 4, 0.0), Vec.filled<f64>(n + 4, 0.0), Vec.filled<f64>(n + 4, 0.0))
+    let items: Vec<u32> = Vec.filled<u32>(n + 4, 0)
     for i in 0..n {
         if big[i] { continue }
         let c: u64 = at[i].to_u64() + 1
-        items[head[c].to_u64()] = i.to_u32()
+        let k: u64 = head[c].to_u64()
+        gx[k] = l.x[i]
+        gy[k] = l.y[i]
+        gr[k] = l.r[i]
+        items[k] = i.to_u32()
         head[c] = head[c] + 1
     }
-    for i in 0..n {
-        if big[i] { continue }
-        let from: u64 = w.small.len()
-        let cx: u64 = at[i].to_u64() % gw
-        let cy: u64 = at[i].to_u64() / gw
-        for yy in (if cy > 0 { cy - 1 } else { 0 })..std.num.min(cy + 2, gh) {
-            let lo: u64 = head[yy * gw + (if cx > 0 { cx - 1 } else { 0 })].to_u64()
-            let hi: u64 = head[yy * gw + std.num.min(cx + 1, gw - 1) + 1].to_u64()
-            for k in items[lo..hi] {
-                let j: u64 = k.to_u64()
-                if j > i && close(l, i, j, slack) { w.small.push(Pair { i: i.to_u32(), j: k }) }
+    for k in 0..head[gw * gh].to_u64() {
+        let i: u32 = items[k]
+        let cx: u64 = at[i.to_u64()].to_u64() % gw
+        let cy: u64 = at[i.to_u64()].to_u64() / gw
+        let (px, py) = (std.simd.f64x4.splat(gx[k]), std.simd.f64x4.splat(gy[k]))
+        let own: simd<f64, 4> = std.simd.f64x4.splat(gr[k] + slack)
+        for yy in cy..std.num.min(cy + 3, gh) {
+            // the rest of this circle's row, then two whole rows, so each pair comes up once
+            let lo: u64 = if yy == cy { k + 1 } else { head[yy * gw + (if cx > 2 { cx - 2 } else { 0 })].to_u64() }
+            let hi: u64 = head[yy * gw + std.num.min(cx + 2, gw - 1) + 1].to_u64()
+            let m: u64 = lo
+            while m < hi {
+                let dx: simd<f64, 4> = std.simd.f64x4.load_slice(gx, m) - px
+                let dy: simd<f64, 4> = std.simd.f64x4.load_slice(gy, m) - py
+                let reach: simd<f64, 4> = std.simd.f64x4.load_slice(gr, m) + own
+                let near: u32 = (dx * dx + dy * dy <= reach * reach).bitmask()
+                while near != 0 {
+                    let q: u64 = m + near.trailing_zeros().to_u64()
+                    near = near & (near - 1)
+                    if q < hi { w.small.push(Pair { i: std.num.min(i, items[q]), j: std.num.max(i, items[q]) }) }
+                }
+                m += 4
             }
         }
-        sort_pairs(mut w.small, from)
     }
 
     // big circles reach any distance, but there are only a few
     for b in 0..n {
         if !big[b] { continue }
-        for j in 0..n {
-            if j == b || !close(l, b, j, slack) { continue }
-            w.big.push(Pair { i: b.to_u32(), j: j.to_u32() })
-            if !big[j] || j > b { w.mixed.push(Pair { i: std.num.min(b, j).to_u32(), j: std.num.max(b, j).to_u32() }) }
+        let (bx, by) = (std.simd.f64x4.splat(l.x[b]), std.simd.f64x4.splat(l.y[b]))
+        let own: simd<f64, 4> = std.simd.f64x4.splat(l.r[b] + slack)
+        let at: u64 = 0
+        while at < n {
+            let near: u32 = 15
+            if at + 4 <= n {
+                let dx: simd<f64, 4> = std.simd.f64x4.load_slice(l.x, at) - bx
+                let dy: simd<f64, 4> = std.simd.f64x4.load_slice(l.y, at) - by
+                let reach: simd<f64, 4> = std.simd.f64x4.load_slice(l.r, at) + own
+                near = (dx * dx + dy * dy <= reach * reach).bitmask()
+            }
+            while near != 0 {
+                let j: u64 = at + near.trailing_zeros().to_u64()
+                near = near & (near - 1)
+                if j >= n || j == b { continue }
+                w.big.push(Pair { i: b.to_u32(), j: j.to_u32() })
+                if !big[j] || j > b { w.mixed.push(Pair { i: std.num.min(b, j).to_u32(), j: std.num.max(b, j).to_u32() }) }
+            }
+            at += 4
         }
-    }
-}
-
-@inline(always)
-fn close(l: Layout, i: u64, j: u64, slack: f64) -> bool {
-    let dx: f64 = l.x[j] - l.x[i]
-    let dy: f64 = l.y[j] - l.y[i]
-    let reach: f64 = l.r[i] + l.r[j] + slack
-    dx * dx + dy * dy <= reach * reach
-}
-
-fn sort_pairs(mut v: Vec<Pair>, from: u64) {
-    for i in from + 1..v.len() {
-        let t: Pair = v[i]
-        let j: u64 = i
-        while j > from && v[j - 1].j > t.j { v[j] = v[j - 1]; j -= 1 }
-        v[j] = t
     }
 }
 
