@@ -4,7 +4,7 @@ Build them with `python -P pipeline/native/build.py`. Every caller keeps its ori
 code and uses it whenever run() returns None: the program is missing, it failed, or
 POLLKADOT_NATIVE=0 is set. POLLKADOT_NATIVE can also be the path of another build.
 """
-import os, struct, subprocess, sys, tempfile
+import os, struct, sys
 import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -41,15 +41,17 @@ def load(path):
     return out
 
 
-def run(command, arrays):
+def run(command, arrays, threads=None):
     """Runs one command on some arrays and returns the arrays it answers with, or None."""
     exe = program()
     if exe is None: return None
+    import subprocess, tempfile
+    env = {**os.environ, 'BLOOD_THREADS': str(threads)} if threads and 'BLOOD_THREADS' not in os.environ else None
     try:
         with tempfile.TemporaryDirectory(prefix='pollkadot-') as tmp:
             src, dst = os.path.join(tmp, 'in.bin'), os.path.join(tmp, 'out.bin')
             dump(src, arrays)
-            r = subprocess.run([exe, command, src, dst], capture_output=True, text=True, errors='replace')
+            r = subprocess.run([exe, command, src, dst], capture_output=True, text=True, errors='replace', env=env)
             if r.returncode == 0: return load(dst)
             why = (r.stderr.strip().splitlines() or [f'exit code {r.returncode}'])[0]
     except (OSError, struct.error, KeyError, ValueError) as e: why = str(e)
@@ -68,7 +70,7 @@ def gaussian_half(sigma):
     return (w/w.sum())[r:]
 
 
-def cartogram(topo, P, state, sigmas, stages, *, grid, anchored, keep_best, taper, init=None, start=None):
+def cartogram(topo, P, state, sigmas, stages, *, grid, anchored, keep_best, taper, init=None, start=None, threads=None):
     """The whole solver loop of carto2.py.
 
     stages is the iteration count of the state, county and clean-up stages, and sigmas has one
@@ -84,9 +86,9 @@ def cartogram(topo, P, state, sigmas, stages, *, grid, anchored, keep_best, tape
         ints([grid, int(anchored), *stages, int(keep_best)]), floats([taper]),
         floats(np.concatenate(arcs)), offsets(arcs), offsets(topo['polys']), offsets(rings), ints(refs),
         floats(P), ints(state), floats(sigmas), offsets(kernels), floats(np.concatenate(kernels or [empty])),
-        floats(empty if init is None else init), floats(g), ints(offs), ints(flag)])
+        floats(empty if init is None else init), floats(g), ints(offs), ints(flag)], threads)
     if out is None: return None
-    names = ['base_xy', 'base_offs', 'xy', 'err', 'hist', 'steps', 'secs', 'final', 's1_xy', 's1_offs', 's1_flag']
+    names = ['base_xy', 'base_offs', 'xy', 'err', 'hist', 'steps', 'secs', 'final', 'rounds', 'spent', 's1_xy', 's1_offs', 's1_flag']
     d = dict(zip(names, out))
     for k in ('base_xy', 'xy', 'hist', 's1_xy'):
         if k in d: d[k] = d[k].reshape(-1, 2)

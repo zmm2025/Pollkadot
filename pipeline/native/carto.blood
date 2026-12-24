@@ -19,7 +19,7 @@ pub struct Problem {
 }
 
 /// What each iteration measured, for the log.
-pub struct Log { hist: Vec<f64>, steps: Vec<u64>, secs: Vec<f64>, t0: u64 }
+pub struct Log { hist: Vec<f64>, steps: Vec<u64>, secs: Vec<f64>, rounds: Vec<u64>, t0: u64 }
 
 /// Everything one iteration works on. cur is the copy of the points that holds the current map.
 struct World {
@@ -29,6 +29,16 @@ struct World {
     shapes: Vec<native.raster.Shapes>
     bands: Vec<native.raster.Band>
     field: native.flow.Field
+    /// Seconds spent in blur, Poisson, cells, points, outlines and painting.
+    spent: Vec<f64>
+    clock: u64
+}
+
+/// Adds the time since the last lap to stage k.
+fn World.lap(mut w: World, k: u64) {
+    let now: u64 = std.perf.now_ns()
+    w.spent[k] = w.spent[k] + (now - w.clock).to_f64() * 1e-9
+    w.clock = now
 }
 
 const COUNTIES: u64 = 16
@@ -143,7 +153,9 @@ fn trace(mut w: World, t: native.geom.Topo, draw: bool) needs { std.tasks.Tasks 
 
 /// The counterpart of rasterize(): areas, and the density grid in w.bands.
 fn rasterize(mut w: World, t: native.geom.Topo, p: [f64], state: [u64]) needs { std.tasks.Tasks } {
+    w.clock = std.perf.now_ns()
     trace(mut w, t, true)
+    w.lap(4)
     let n: u64 = p.len()
     let lx: u64 = w.field.lx
     let ly: u64 = w.field.ly
@@ -186,26 +198,39 @@ fn rasterize(mut w: World, t: native.geom.Topo, p: [f64], state: [u64]) needs { 
     }
     let least: f64 = 5e-3 * land
     std.tasks.par_for_chunks_mut(mut w.bands, 4) { _i, mut bs => for i in 0..bs.len() { raise(mut bs[i].d, least) } }
+    w.lap(5)
 }
 
 fn raise(mut d: [f64], least: f64) { for i in 0..d.len() { d[i] = if d[i] > least { d[i] } else { least } } }
 
 /// One iteration of the free flow. Writes the moved points to copy `to`.
 fn step_free(mut w: World, q: Problem, it: u64, to: u64) -> u64 needs { std.tasks.Tasks } {
+    w.clock = std.perf.now_ns()
     w.field.blur(w.bands, q.kernels[q.kernel_offs[it]..q.kernel_offs[it + 1]])
+    w.lap(0)
     let mean: f64 = native.geom.sum(w.field.d) / w.field.d.len().to_f64()
     w.field.solve(mean)
+    w.lap(1)
     w.field.set_cells(mean)
-    advance(mut w, to)
+    w.lap(2)
+    let steps: u64 = advance(mut w, to)
+    w.lap(3)
+    steps
 }
 
 /// One iteration with every state closed. The states are those of the last rasterize().
 fn step_closed(mut w: World, mut g: native.regions.Regions, q: Problem, it: u64, to: u64) -> u64 needs { std.tasks.Tasks } {
+    w.clock = std.perf.now_ns()
     w.field.blur(w.bands, q.kernels[q.kernel_offs[it]..q.kernel_offs[it + 1]])
+    w.lap(0)
     g.setup(w.bands, w.field.d)
     g.solve(w.field.d)
+    w.lap(1)
     g.set_cells(mut w.field, native.geom.sum(w.field.d) / w.field.d.len().to_f64(), q.taper)
-    advance(mut w, to)
+    w.lap(2)
+    let steps: u64 = advance(mut w, to)
+    w.lap(3)
+    steps
 }
 
 /// The weights of the state stage: each county gets its share of its state's by land area.
@@ -248,6 +273,7 @@ fn run_anchored(mut w: World, mut q: Problem, base: [native.geom.Pt], base_offs:
     let g: native.regions.Regions = native.regions.Regions.new(w.field.lx, w.field.ly)
     for it in q.states..q.states + q.main {
         let steps: u64 = step_closed(mut w, mut g, q, it, (w.cur + 1) % 3)
+        log.rounds.push(g.rounds)
         rasterize(mut w, q.topo, q.p, q.state)
         let _ = note(mut log, w.area, q.p, steps)
     }
@@ -277,7 +303,7 @@ fn note(mut log: Log, area: [f64], p: [f64], steps: u64) -> f64 {
 }
 
 pub fn run(mut r: native.io.Reader, mut out: native.io.Writer) needs { std.tasks.Tasks, native.fft.Libm } fails { native.io.Bad } {
-    let log: Log = Log { hist: [], steps: [], secs: [], t0: std.perf.now_ns() }
+    let log: Log = Log { hist: [], steps: [], secs: [], rounds: [], t0: std.perf.now_ns() }
     let (q, xy, offs, init, start) = read(mut r)?
     let n: u64 = q.p.len()
 
@@ -313,6 +339,7 @@ pub fn run(mut r: native.io.Reader, mut out: native.io.Writer) needs { std.tasks
     let w: World = World {
         parts: move parts, cur: 0, area: [], shapes: native.raster.make_shapes(n, COUNTIES),
         bands: native.raster.make_bands(lx, ly, n), field: native.flow.Field.new(lx, ly),
+        spent: Vec.filled<f64>(6, 0.0), clock: 0,
     }
     let best: u64 = 3
     let best_err: f64 = std.f64.INFINITY
@@ -351,6 +378,8 @@ pub fn run(mut r: native.io.Reader, mut out: native.io.Writer) needs { std.tasks
     out.u64s(log.steps)
     out.f64s(log.secs)
     out.f64s([best_err, e.weighted, e.median])
+    out.u64s(log.rounds)
+    out.f64s(w.spent)
     out.append(s1)
 }
 

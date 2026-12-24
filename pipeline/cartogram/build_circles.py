@@ -17,7 +17,7 @@ FILL = 0.5
 # circle_meta.json are kept, so adding years doesn't resize (or force rebuilding) the existing layouts.
 import json
 old = json.load(open('data/circles/circle_meta.json'))['scales'] if os.path.exists('data/circles/circle_meta.json') else {}
-scales = {}
+scales = {}; todo = []
 for metric, lst in jobs.items():
     if metric in old: k = old[metric]
     else: ref = load(lst[len(lst)//2][1]) if metric != 'land' else dl.AREA; k = FILL*dl.AREA.sum()/ref.sum()
@@ -25,8 +25,9 @@ for metric, lst in jobs.items():
     for key, path in lst:
         out = f'data/circles/circ_{metric}_{key}.npy'
         if os.path.exists(out): continue
-        w = dl.AREA if metric == 'land' else load(path); cx, cy, r = dl.circles(w, k, iters=2500)
-        np.save(out, np.stack([cx, cy, r]).astype(np.float32))
-        print(metric, key, 'max overlap', dl.overlap_report(cx, cy, r), flush=True)
+        todo.append((metric, key, out, dl.AREA if metric == 'land' else load(path), k))
+for (metric, key, out, *_), (cx, cy, r) in zip(todo, dl.layouts([t[3:] for t in todo], iters=2500)):
+    np.save(out, np.stack([cx, cy, r]).astype(np.float32))
+    print(metric, key, 'max overlap', dl.overlap_report(cx, cy, r), flush=True)
 
 json.dump(dict(scales=scales, cent=np.round(dl.CENT, 3).tolist(), area=np.round(dl.AREA, 4).tolist()), open('data/circles/circle_meta.json', 'w'))

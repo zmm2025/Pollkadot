@@ -276,37 +276,46 @@ fn floor4(v: simd<f64, 4>) -> simd<f64, 4> {
 }
 
 /// Bilinear lookup of one point, in scipy.ndimage.map_coordinates' order of operations.
+/// span is stride + 2.
 @inline(always)
-fn blend(cell: [simd<f64, 4>], at: u64, stride: u64, x0: f64, x1: f64, y0: f64, y1: f64) -> simd<f64, 4> {
-    let c: [simd<f64, 4>] = cell[at..at + stride + 2]
+@overflow(wrap)
+fn blend(cell: [simd<f64, 4>], at: u64, span: u64, x0: f64, x1: f64, y0: f64, y1: f64) -> simd<f64, 4> {
+    let c: [simd<f64, 4>] = cell[at..at + span]
     let wx0: simd<f64, 4> = splat(x0)
     let wx1: simd<f64, 4> = splat(x1)
     let wy0: simd<f64, 4> = splat(y0)
     let wy1: simd<f64, 4> = splat(y1)
-    ((c[0] * wy0 * wx0 + c[1] * wy0 * wx1) + c[stride] * wy1 * wx0) + c[stride + 1] * wy1 * wx1
+    ((c[0] * wy0 * wx0 + c[1] * wy0 * wx1) + c[span - 2] * wy1 * wx0) + c[span - 1] * wy1 * wx1
 }
+
+/// What every lookup needs to know about the grid.
+@derive(Copy)
+struct Frame { xmax: simd<f64, 4>, ymax: simd<f64, 4>, stride: simd<f64, 4>, span: u64 }
 
 /// The velocity at four points, each at its own time.
 @inline(always)
-fn velocity(cell: [simd<f64, 4>], stride: u64, xmax: simd<f64, 4>, ymax: simd<f64, 4>, px: simd<f64, 4>, py: simd<f64, 4>, t: simd<f64, 4>) -> Vel {
+fn velocity(cell: [simd<f64, 4>], f: Frame, px: simd<f64, 4>, py: simd<f64, 4>, t: simd<f64, 4>) -> Vel {
     let one: simd<f64, 4> = splat(1.0)
     let cx: simd<f64, 4> = px - splat(0.5)
     let cy: simd<f64, 4> = py - splat(0.5)
     let fx: simd<f64, 4> = floor4(cx)
     let fy: simd<f64, 4> = floor4(cy)
-    let x0: [f64; 4] = (one - (cx - fx)).to_array()
-    let y0: [f64; 4] = (one - (cy - fy)).to_array()
-    let x1: [f64; 4] = (one - (one - (cx - fx))).to_array()
-    let y1: [f64; 4] = (one - (one - (cy - fy))).to_array()
+    let wx: simd<f64, 4> = one - (cx - fx)
+    let wy: simd<f64, 4> = one - (cy - fy)
+    let x0: [f64; 4] = wx.to_array()
+    let y0: [f64; 4] = wy.to_array()
+    let x1: [f64; 4] = (one - wx).to_array()
+    let y1: [f64; 4] = (one - wy).to_array()
     // past an edge both neighbours are the edge cell, which is what the border holds
-    let ix: simd<f64, 4> = std.simd.f64x4.min(std.simd.f64x4.max(fx, splat(-1.0)), xmax) + one
-    let iy: simd<f64, 4> = std.simd.f64x4.min(std.simd.f64x4.max(fy, splat(-1.0)), ymax) + one
-    let at: [f64; 4] = (iy * splat(stride.to_f64()) + ix).to_array()
+    let ix: simd<f64, 4> = std.simd.f64x4.min(std.simd.f64x4.max(fx, splat(-1.0)), f.xmax) + one
+    let iy: simd<f64, 4> = std.simd.f64x4.min(std.simd.f64x4.max(fy, splat(-1.0)), f.ymax) + one
+    // adding 2^52 leaves the whole number in the low bits
+    let at: [f64; 4] = ((iy * f.stride + ix) + splat(4503599627370496.0)).to_array()
     let m: M = transpose(M {
-        a: blend(cell, at[0].to_u64(), stride, x0[0], x1[0], y0[0], y1[0]),
-        b: blend(cell, at[1].to_u64(), stride, x0[1], x1[1], y0[1], y1[1]),
-        c: blend(cell, at[2].to_u64(), stride, x0[2], x1[2], y0[2], y1[2]),
-        d: blend(cell, at[3].to_u64(), stride, x0[3], x1[3], y0[3], y1[3]),
+        a: blend(cell, at[0].to_bits() & 0xffff_ffff, f.span, x0[0], x1[0], y0[0], y1[0]),
+        b: blend(cell, at[1].to_bits() & 0xffff_ffff, f.span, x0[1], x1[1], y0[1], y1[1]),
+        c: blend(cell, at[2].to_bits() & 0xffff_ffff, f.span, x0[2], x1[2], y0[2], y1[2]),
+        d: blend(cell, at[3].to_bits() & 0xffff_ffff, f.span, x0[3], x1[3], y0[3], y1[3]),
     })
     let rho: simd<f64, 4> = (one - t) * m.a + t * m.d
     Vel { x: m.b / rho, y: m.c / rho }
@@ -314,39 +323,36 @@ fn velocity(cell: [simd<f64, 4>], stride: u64, xmax: simd<f64, 4>, ymax: simd<f6
 
 const LANES: u64 = 128
 
-/// Scratch for a batch of points: position, clock, step and the four slopes.
-pub struct Batch { x: Vec<f64>, y: Vec<f64>, t: Vec<f64>, id: Vec<u32>, h: Vec<simd<f64, 4>>, k1: Vec<Vel>, k2: Vec<Vel>, k3: Vec<Vel> }
+/// Scratch for a batch of points in groups of four: position, clock, step and slopes.
+pub struct Batch { x: Vec<f64>, y: Vec<f64>, t: Vec<f64>, id: Vec<u32>, g: Vec<Group> }
+
+@derive(Copy)
+struct Group { x: simd<f64, 4>, y: simd<f64, 4>, t: simd<f64, 4>, h: simd<f64, 4>, k1: Vel, k2: Vel, k3: Vel }
 
 pub fn Batch.new() -> Batch {
     let z: simd<f64, 4> = splat(0.0)
     let v: Vel = Vel { x: z, y: z }
-    let g: u64 = LANES / 4
     Batch {
         x: Vec.filled<f64>(LANES, 0.0), y: Vec.filled<f64>(LANES, 0.0), t: Vec.filled<f64>(LANES, 0.0), id: Vec.filled<u32>(LANES, 0),
-        h: Vec.filled<simd<f64, 4>>(g, z), k1: Vec.filled<Vel>(g, v), k2: Vec.filled<Vel>(g, v), k3: Vec.filled<Vel>(g, v),
+        g: Vec.filled<Group>(LANES / 4, Group { x: z, y: z, t: z, h: z, k1: v, k2: v, k3: v }),
     }
 }
 
 /// Moves points along the flow from time 0 to 1 with fourth-order Runge-Kutta. Every point has
 /// its own clock and takes steps of at most a quarter of a cell. Returns the most steps any took.
 pub fn integrate(cell: [simd<f64, 4>], lx: u64, ly: u64, from: [native.geom.Pt], mut out: [native.geom.Pt], mut b: Batch) -> u64 {
+    let f: Frame = Frame { xmax: splat(lx.to_f64() - 1.0), ymax: splat(ly.to_f64() - 1.0), stride: splat((lx + 2).to_f64()), span: lx + 4 }
     let most: u64 = 0
     let at: u64 = 0
     while at < from.len() {
         let n: u64 = std.num.min(LANES, from.len() - at)
-        most = std.num.max(most, run_batch(cell, lx, ly, from[at..at + n], mut out[at..at + n], mut b))
+        most = std.num.max(most, run_batch(cell, f, from[at..at + n], mut out[at..at + n], mut b))
         at += n
     }
     most
 }
 
-fn run_batch(cell: [simd<f64, 4>], lx: u64, ly: u64, from: [native.geom.Pt], mut out: [native.geom.Pt], mut b: Batch) -> u64 {
-    let stride: u64 = lx + 2
-    let xm: simd<f64, 4> = splat(lx.to_f64() - 1.0)
-    let ym: simd<f64, 4> = splat(ly.to_f64() - 1.0)
-    let half: simd<f64, 4> = splat(0.5)
-    let one: simd<f64, 4> = splat(1.0)
-    let two: simd<f64, 4> = splat(2.0)
+fn run_batch(cell: [simd<f64, 4>], f: Frame, from: [native.geom.Pt], mut out: [native.geom.Pt], mut b: Batch) -> u64 {
     let n: u64 = from.len()
     for i in 0..n {
         b.x[i] = from[i].x
@@ -356,40 +362,19 @@ fn run_batch(cell: [simd<f64, 4>], lx: u64, ly: u64, from: [native.geom.Pt], mut
     }
     let steps: u64 = 0
     while n > 0 {
-        steps += 1
         // fill the last group with copies of a live point
         let g: u64 = (n + 3) / 4
         for i in n..g * 4 { b.x[i] = b.x[0]; b.y[i] = b.y[0]; b.t[i] = b.t[0] }
         for i in 0..g {
-            let t: simd<f64, 4> = load(b.t, i * 4)
-            let v: Vel = velocity(cell, stride, xm, ym, load(b.x, i * 4), load(b.y, i * 4), t)
-            let speed: simd<f64, 4> = std.simd.f64x4.max((v.x * v.x + v.y * v.y).sqrt(), splat(1e-9))
-            b.h[i] = std.simd.f64x4.min(std.simd.f64x4.min(splat(1.0 / 25.0), splat(0.25) / speed), one - t)
-            b.k1[i] = v
+            b.g[i].x = load(b.x, i * 4)
+            b.g[i].y = load(b.y, i * 4)
+            b.g[i].t = load(b.t, i * 4)
         }
+        steps += run_groups(cell, f, mut b.g[0..g])
         for i in 0..g {
-            let h: simd<f64, 4> = half * b.h[i]
-            let v: Vel = b.k1[i]
-            b.k2[i] = velocity(cell, stride, xm, ym, load(b.x, i * 4) + h * v.x, load(b.y, i * 4) + h * v.y, load(b.t, i * 4) + h)
-        }
-        for i in 0..g {
-            let h: simd<f64, 4> = half * b.h[i]
-            let v: Vel = b.k2[i]
-            b.k3[i] = velocity(cell, stride, xm, ym, load(b.x, i * 4) + h * v.x, load(b.y, i * 4) + h * v.y, load(b.t, i * 4) + h)
-        }
-        for i in 0..g {
-            let h: simd<f64, 4> = b.h[i]
-            let (v1, v2, v3) = (b.k1[i], b.k2[i], b.k3[i])
-            let x: simd<f64, 4> = load(b.x, i * 4)
-            let y: simd<f64, 4> = load(b.y, i * 4)
-            let t: simd<f64, 4> = load(b.t, i * 4)
-            let v4: Vel = velocity(cell, stride, xm, ym, x + h * v3.x, y + h * v3.y, t + h)
-            let sixth: simd<f64, 4> = h / splat(6.0)
-            let nx: simd<f64, 4> = x + sixth * (((v1.x + two * v2.x) + two * v3.x) + v4.x)
-            let ny: simd<f64, 4> = y + sixth * (((v1.y + two * v2.y) + two * v3.y) + v4.y)
-            std.simd.f64x4.min(std.simd.f64x4.max(nx, half), xm + half).store_slice(mut b.x, i * 4)
-            std.simd.f64x4.min(std.simd.f64x4.max(ny, half), ym + half).store_slice(mut b.y, i * 4)
-            (t + h).store_slice(mut b.t, i * 4)
+            b.g[i].x.store_slice(mut b.x, i * 4)
+            b.g[i].y.store_slice(mut b.y, i * 4)
+            b.g[i].t.store_slice(mut b.t, i * 4)
         }
         // finished points leave, the rest close up
         let w: u64 = 0
@@ -407,4 +392,47 @@ fn run_batch(cell: [simd<f64, 4>], lx: u64, ly: u64, from: [native.geom.Pt], mut
         n = w
     }
     steps
+}
+
+/// Steps all groups together until some point is done, and returns the number of steps.
+/// Each slope is one loop over the groups, so the processor can work on several at once.
+fn run_groups(cell: [simd<f64, 4>], f: Frame, mut gs: [Group]) -> u64 {
+    let half: simd<f64, 4> = splat(0.5)
+    let one: simd<f64, 4> = splat(1.0)
+    let two: simd<f64, 4> = splat(2.0)
+    let n: u64 = gs.len()
+    let steps: u64 = 0
+    loop {
+        steps += 1
+        for i in 0..n {
+            let g: Group = gs[i]
+            let v: Vel = velocity(cell, f, g.x, g.y, g.t)
+            let speed: simd<f64, 4> = std.simd.f64x4.max((v.x * v.x + v.y * v.y).sqrt(), splat(1e-9))
+            gs[i].h = std.simd.f64x4.min(std.simd.f64x4.min(splat(1.0 / 25.0), splat(0.25) / speed), one - g.t)
+            gs[i].k1 = v
+        }
+        for i in 0..n {
+            let g: Group = gs[i]
+            let h: simd<f64, 4> = half * g.h
+            gs[i].k2 = velocity(cell, f, g.x + h * g.k1.x, g.y + h * g.k1.y, g.t + h)
+        }
+        for i in 0..n {
+            let g: Group = gs[i]
+            let h: simd<f64, 4> = half * g.h
+            gs[i].k3 = velocity(cell, f, g.x + h * g.k2.x, g.y + h * g.k2.y, g.t + h)
+        }
+        let done: bool = false
+        for i in 0..n {
+            let g: Group = gs[i]
+            let k4: Vel = velocity(cell, f, g.x + g.h * g.k3.x, g.y + g.h * g.k3.y, g.t + g.h)
+            let sixth: simd<f64, 4> = g.h / splat(6.0)
+            let x: simd<f64, 4> = g.x + sixth * (((g.k1.x + two * g.k2.x) + two * g.k3.x) + k4.x)
+            let y: simd<f64, 4> = g.y + sixth * (((g.k1.y + two * g.k2.y) + two * g.k3.y) + k4.y)
+            gs[i].x = std.simd.f64x4.min(std.simd.f64x4.max(x, half), f.xmax + half)
+            gs[i].y = std.simd.f64x4.min(std.simd.f64x4.max(y, half), f.ymax + half)
+            gs[i].t = g.t + g.h
+            if (g.t + g.h >= splat(1.0 - 1e-12)).any() { done = true }
+        }
+        if done { return steps }
+    }
 }

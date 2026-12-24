@@ -7,13 +7,19 @@ is distorted differently from the rest of it.
 
 Modes
   free      : one global flow; the sea has the mean land density, so coasts may move.
-  anchored  : stage 1 = state-level cartogram (each county gets its state's density);
+  staged    : stage 1 = state-level cartogram (each county gets its state's density);
+              then one global flow with county densities at the finest blur. This is how the
+              2008-2026 population and 2016-2026 Senate maps were made (--iters 16).
+  anchored  : stage 1 as above;
               stage 2 = county flow with NO flux across state borders (Poisson solved per
               state with Neumann boundaries), so state outlines stay close to stage 1;
               stage 3 = a few unconstrained iterations to remove the residual error.
 Options
   --init file.npz  start from another cartogram's vertex positions (warm start)
-usage: carto2.py topo.pkl weights.csv out.npz --mode free|anchored [--init X.npz] [--iters N] [--grid G]
+  --jobs file      make many maps in one run: one "weights.csv out.npz [options]" per line,
+                   which goes much faster than one run each. --out-dir puts them elsewhere.
+usage: carto2.py topo.pkl weights.csv out.npz --mode free|staged|anchored [--init X.npz] [--iters N] [--grid G]
+       carto2.py topo.pkl --jobs pipeline/cartogram/maps.txt [--out-dir DIR]
 
 When the compiled solver is built (pipeline/native), it does the work and this file only reads
 the inputs and saves the result. POLLKADOT_NATIVE=0 runs the Python below, which is the reference.
@@ -24,49 +30,84 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import native
 
 ap = argparse.ArgumentParser()
-ap.add_argument('topo'); ap.add_argument('weights'); ap.add_argument('out')
+ap.add_argument('topo'); ap.add_argument('weights', nargs='?'); ap.add_argument('out', nargs='?')
 ap.add_argument('--mode', default='free'); ap.add_argument('--init'); ap.add_argument('--iters', type=int, default=24)
 ap.add_argument('--grid', type=int, default=1024); ap.add_argument('--s1iters', type=int, default=14)
 ap.add_argument('--keep-best', dest='keep_best', action='store_true'); ap.add_argument('--s3iters', type=int, default=4); ap.add_argument('--taper', type=float, default=3.0)
+ap.add_argument('--jobs'); ap.add_argument('--out-dir', dest='out_dir')
 A_ = ap.parse_args(); TAPER = A_.taper
+if not A_.jobs and not (A_.weights and A_.out): ap.error('give weights.csv and out.npz, or --jobs')
 
 T = pickle.load(open(A_.topo, 'rb'))
-wt = {r['fips']: float(r['pop']) for r in csv.DictReader(open(A_.weights))}
 ids = T['ids']; N = len(ids)
-P_true = np.maximum(np.array([wt.get(i, 0.0) for i in ids]), 1e-6*max(wt.values()))
-miss = [i for i in ids if i not in wt]
-if miss: print('WARNING no weight for', len(miss), miss[:8])
 state_of = np.array([int(s) for s in T['state']])
 ust = np.unique(state_of); sidx = np.searchsorted(ust, state_of)   # 0..50
 
+def read_weights(path):
+    wt = {r['fips']: float(r['pop']) for r in csv.DictReader(open(path))}
+    miss = [i for i in ids if i not in wt]
+    if miss: print('WARNING no weight for', len(miss), miss[:8])
+    return np.maximum(np.array([wt.get(i, 0.0) for i in ids]), 1e-6*max(wt.values()))
+
 def sigma_for(it, start): return max(0.5, start*0.5**it)
 
-def solve_native():
+def solve_native(a, P, say=print, threads=None):
     """Runs the compiled solver and saves its result. False means Python has to do it."""
     if native.program() is None: return False
-    t0 = time.time(); staged = A_.mode == 'anchored' and not A_.init; start = None
-    init = np.load(A_.init)['xy'].astype(np.float64) if A_.init else None
+    staged = a.mode in ('anchored', 'staged') and not a.init; start = None
+    init = np.load(a.init)['xy'].astype(np.float64) if a.init else None
     if staged:
-        s1file = A_.out.replace('.npz', '_s1.npy'); s1 = A_.s1iters
-        if os.path.exists(s1file):
+        closed = a.mode == 'anchored'; s1file = a.out.replace('.npz', '_s1.npy'); s1 = a.s1iters
+        if closed and os.path.exists(s1file):
             z = np.load(s1file, allow_pickle=True).item(); start = (z['g'], z['offs'], z['flag']); s1 = 0
-        stages = [s1, A_.iters, A_.s3iters]; tags = ['S1', 'S2', 'S3']
-        sig = [[sigma_for(i, 4.0) for i in range(s1)], [sigma_for(i, 2.0) for i in range(A_.iters)], [0.5]*A_.s3iters]
-    else: stages = [0, A_.iters, 0]; tags = ['', 'F', '']; sig = [[], [sigma_for(i, 1.0 if A_.init else 4.0) for i in range(A_.iters)], []]
-    r = native.cartogram(T, P_true, sidx, sum(sig, []), stages, grid=A_.grid, anchored=staged,
-                         keep_best=A_.keep_best and not staged, taper=TAPER, init=init, start=start)
+        tags = ['S1']*s1 + ['S2']*a.iters + ['S3']*a.s3iters; nums = [*range(s1), *range(a.iters), *range(a.s3iters)]
+        stages = [s1, a.iters, a.s3iters] if closed else [s1, 0, a.iters + a.s3iters]
+        sig = [sigma_for(i, 4.0) for i in range(s1)] + [sigma_for(i, 2.0) if closed else 0.5 for i in range(a.iters)] + [0.5]*a.s3iters
+    else: tags = ['F']*a.iters; nums = [*range(a.iters)]; stages = [0, a.iters, 0]; sig = [sigma_for(i, 1.0 if a.init else 4.0) for i in nums]
+    r = native.cartogram(T, P, sidx, sig, stages, grid=a.grid, anchored=staged, keep_best=a.keep_best and not staged,
+                         taper=a.taper, init=init, start=start, threads=threads)
     if r is None: return False
-    k = 0
-    for tag, sg in zip(tags, sig):
-        for i, x in enumerate(sg):
-            print(f'{tag} {i+1}: sigma {x:.2f} steps {r["steps"][k]} weighted|err| {r["hist"][k][0]:.4f} median {r["hist"][k][1]:.4f} ({r["secs"][k]:.1f}s)', flush=True); k += 1
-    if staged and s1: np.save(s1file, dict(g=r['s1_xy'], offs=r['s1_offs'], flag=r['s1_flag'].astype(np.int8)))
-    if A_.keep_best and not staged: print(f'keeping best iterate: weighted|err| {r["final"][0]:.4f}')
-    np.savez_compressed(A_.out, xy=r['xy'], err=r['err'], hist=r['hist'])
+    for k, tag in enumerate(tags):
+        say(f'{tag} {nums[k]+1}: sigma {sig[k]:.2f} steps {r["steps"][k]} weighted|err| {r["hist"][k][0]:.4f} median {r["hist"][k][1]:.4f} ({r["secs"][k]:.1f}s)')
+    if staged and closed and s1: np.save(s1file, dict(g=r['s1_xy'], offs=r['s1_offs'], flag=r['s1_flag'].astype(np.int8)))
+    if a.keep_best and not staged: say(f'keeping best iterate: weighted|err| {r["final"][0]:.4f}')
+    np.savez_compressed(a.out, xy=r['xy'], err=r['err'], hist=r['hist'])
     if not os.path.exists('data/cartograms/base.npz'): np.savez_compressed('data/cartograms/base.npz', base_xy=r['base_xy'], base_offs=r['base_offs'])
-    print('final', *r['final'][1:].tolist()); return True
+    say(f'final {r["final"][1]} {r["final"][2]}'); return True
 
-if solve_native(): sys.exit()
+def run_jobs():
+    """Makes every map in the jobs file, a few at a time. A map waits for the one it starts from."""
+    import shlex, subprocess
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    jobs = []
+    for line in open(A_.jobs, encoding='utf-8'):
+        words = shlex.split(line, comments=True)
+        if not words: continue
+        a = ap.parse_args([A_.topo, *words])
+        if A_.out_dir: os.makedirs(A_.out_dir, exist_ok=True); a.out = os.path.join(A_.out_dir, os.path.basename(a.out))
+        jobs.append((a, words))
+    ready = {os.path.abspath(a.out): Event() for a, _ in jobs}; cpus = os.cpu_count() or 1; wide = max(1, min(4, cpus//3))
+    # reading, solving and compressing all happen outside Python's lock, so threads are enough
+    def one(job):
+        a, words = job; t = time.time(); lines = []
+        try:
+            wait = ready.get(os.path.abspath(a.init)) if a.init else None
+            if wait: wait.wait()
+            ok = solve_native(a, read_weights(a.weights), lines.append, threads=-(-cpus//wide))
+            if not ok:
+                cmd = [sys.executable, '-P', os.path.abspath(__file__), A_.topo, words[0], a.out, *words[2:]]
+                r = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace', env={**os.environ, 'POLLKADOT_NATIVE': '0'})
+                lines.append(r.stdout + r.stderr); ok = r.returncode == 0
+            if ok: print('\n'.join([f'== {a.out} ({time.time()-t:.1f}s)', *lines]), flush=True)
+            else: print('\n'.join([f'== {a.out} FAILED', *lines]), file=sys.stderr, flush=True)
+            return ok
+        finally: ready[os.path.abspath(a.out)].set()
+    with ThreadPoolExecutor(wide if native.program() else 1) as pool: return all(list(pool.map(one, jobs)))
+
+if A_.jobs: sys.exit(0 if run_jobs() else 1)
+P_true = read_weights(A_.weights)
+if solve_native(A_, P_true): sys.exit()
 
 from scipy.fft import dctn, idctn
 from scipy.ndimage import map_coordinates, gaussian_filter, distance_transform_edt
@@ -243,24 +284,24 @@ def log(tag, it, P, A, sig, steps):
     e, wm, med = errors(A, P); hist.append((wm, med))
     print(f'{tag} {it}: sigma {sig:.2f} steps {steps} weighted|err| {wm:.4f} median {med:.4f} ({time.time()-t0:.0f}s)', flush=True)
 
-if A_.mode == 'anchored' and not A_.init:
+if A_.mode in ('anchored', 'staged') and not A_.init:
     # stage 1: state-level densities (county keeps its state's density)
     Ps = np.bincount(sidx, weights=P_true); As = np.bincount(sidx, weights=A_geo)
     P1 = A_geo*(Ps/As)[sidx]
     import os
     s1file = A_.out.replace('.npz', '_s1.npy')
-    if os.path.exists(s1file):
+    if A_.mode == 'anchored' and os.path.exists(s1file):
         z = np.load(s1file, allow_pickle=True).item(); g = set_arcs(split_by(z['g'], z['offs'])); FLAG = z['flag']; A_.s1iters = 0
     D, A, _ = rasterize(g, P1)
     for it in range(A_.s1iters):
         sg = sigma_for(it, 4.0); Db = gaussian_filter(D, sg)
         g, st = flow_free(Db, g); g = redensify(g, 0.5); D, A, _ = rasterize(g, P1); log('S1', it+1, P1, A, sg, st)
-    if A_.s1iters: np.save(s1file, dict(g=g, offs=offs, flag=FLAG))
-    # stage 2: county densities, state borders closed
-    D, A, reg = rasterize(g, P_true, True)
+    if A_.s1iters and A_.mode == 'anchored': np.save(s1file, dict(g=g, offs=offs, flag=FLAG))
+    # stage 2: county densities, state borders closed ('staged' leaves them open)
+    D, A, reg = rasterize(g, P_true, True); staged = A_.mode == 'staged'
     for it in range(A_.iters):
-        sg = sigma_for(it, 2.0); Db = gaussian_filter(D, sg)
-        g, st = flow_regions(Db, reg, g); g = redensify(g, 0.5); D, A, reg = rasterize(g, P_true, True); log("S2", it+1, P_true, A, sg, st)
+        sg = 0.5 if staged else sigma_for(it, 2.0); Db = gaussian_filter(D, sg)
+        g, st = flow_free(Db, g) if staged else flow_regions(Db, reg, g); g = redensify(g, 0.5); D, A, reg = rasterize(g, P_true, True); log("S2", it+1, P_true, A, sg, st)
     # stage 3: short global clean-up
     for it in range(A_.s3iters):
         g, st = flow_free(gaussian_filter(D, 0.5), g); g = redensify(g, 0.5); D, A, _ = rasterize(g, P_true); log('S3', it+1, P_true, A, 0.5, st)

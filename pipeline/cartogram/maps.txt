@@ -1,0 +1,71 @@
+# How each map in data/cartograms was made: weights, output, options.
+#
+#   python -P pipeline/cartogram/carto2.py data/geometry/topo_s.pkl --jobs pipeline/cartogram/maps.txt --out-dir build/maps
+#
+# Without --out-dir it rebuilds data/cartograms, and each map waits for the one it starts from.
+
+# States first, then one global flow
+data/weights/pop/pop_2008.csv      data/cartograms/contig_pop_2008.npz       --mode staged --iters 16
+data/weights/pop/pop_2010.csv      data/cartograms/contig_pop_2010.npz       --mode staged --iters 16
+data/weights/pop/pop_2012.csv      data/cartograms/contig_pop_2012.npz       --mode staged --iters 16
+data/weights/pop/pop_2014.csv      data/cartograms/contig_pop_2014.npz       --mode staged --iters 16
+data/weights/pop/pop_2016.csv      data/cartograms/contig_pop_2016.npz       --mode staged --iters 16
+data/weights/pop/pop_2018.csv      data/cartograms/contig_pop_2018.npz       --mode staged --iters 16
+data/weights/pop/pop_2020.csv      data/cartograms/contig_pop_2020.npz       --mode staged --iters 16
+data/weights/pop/pop_2022.csv      data/cartograms/contig_pop_2022.npz       --mode staged --iters 16
+data/weights/pop/pop_2024.csv      data/cartograms/contig_pop_2024.npz       --mode staged --iters 16
+data/weights/pop/pop_2026.csv      data/cartograms/contig_pop_2026.npz       --mode staged --iters 16
+data/weights/w/senate_2016.csv     data/cartograms/contig_senate_2016.npz    --mode staged --iters 16
+data/weights/w/senate_2018.csv     data/cartograms/contig_senate_2018.npz    --mode staged --iters 16
+data/weights/w/senate_2020.csv     data/cartograms/contig_senate_2020.npz    --mode staged --iters 16
+data/weights/w/senate_2022.csv     data/cartograms/contig_senate_2022.npz    --mode staged --iters 16
+data/weights/w/senate_2024.csv     data/cartograms/contig_senate_2024.npz    --mode staged --iters 16
+data/weights/w/senate_2026.csv     data/cartograms/contig_senate_2026.npz    --mode staged --iters 16
+
+# Warm starts
+data/weights/pop/pop_2000.csv      data/cartograms/contig_pop_2000.npz       --mode free --init data/cartograms/contig_pop_2008.npz --iters 6 --keep-best
+data/weights/pop/pop_2002.csv      data/cartograms/contig_pop_2002.npz       --mode free --init data/cartograms/contig_pop_2008.npz --iters 6 --keep-best
+data/weights/pop/pop_2004.csv      data/cartograms/contig_pop_2004.npz       --mode free --init data/cartograms/contig_pop_2008.npz --iters 6 --keep-best
+data/weights/pop/pop_2006.csv      data/cartograms/contig_pop_2006.npz       --mode free --init data/cartograms/contig_pop_2008.npz --iters 6 --keep-best
+data/weights/w/senate_2000.csv     data/cartograms/contig_senate_2000.npz    --mode free --init data/cartograms/contig_senate_2016.npz --iters 6 --keep-best
+data/weights/w/senate_2002.csv     data/cartograms/contig_senate_2002.npz    --mode free --init data/cartograms/contig_senate_2016.npz --iters 6 --keep-best
+data/weights/w/senate_2004.csv     data/cartograms/contig_senate_2004.npz    --mode free --init data/cartograms/contig_senate_2016.npz --iters 6 --keep-best
+data/weights/w/senate_2006.csv     data/cartograms/contig_senate_2006.npz    --mode free --init data/cartograms/contig_senate_2016.npz --iters 6 --keep-best
+data/weights/w/senate_2008.csv     data/cartograms/contig_senate_2008.npz    --mode free --init data/cartograms/contig_senate_2016.npz --iters 6 --keep-best
+data/weights/w/senate_2010.csv     data/cartograms/contig_senate_2010.npz    --mode free --init data/cartograms/contig_senate_2016.npz --iters 6 --keep-best
+data/weights/w/senate_2012.csv     data/cartograms/contig_senate_2012.npz    --mode free --init data/cartograms/contig_senate_2016.npz --iters 6 --keep-best
+data/weights/w/senate_2014.csv     data/cartograms/contig_senate_2014.npz    --mode free --init data/cartograms/contig_senate_2016.npz --iters 6 --keep-best
+data/weights/w/votes_2000.csv      data/cartograms/contig_votes_2000.npz     --mode free --init data/cartograms/contig_pop_2000.npz --iters 12 --keep-best
+data/weights/w/votes_2004.csv      data/cartograms/contig_votes_2004.npz     --mode free --init data/cartograms/contig_pop_2004.npz --iters 12 --keep-best
+data/weights/w/votes_2012.csv      data/cartograms/contig_votes_2012.npz     --mode free --init data/cartograms/contig_pop_2012.npz --iters 12 --keep-best
+data/weights/w/votes_2020.csv      data/cartograms/contig_votes_2020.npz     --mode free --init data/cartograms/contig_pop_2020.npz --iters 12 --keep-best
+data/weights/w/votes_2024.csv      data/cartograms/contig_votes_2024.npz     --mode free --init data/cartograms/contig_pop_2024.npz --iters 12 --keep-best
+data/weights/w/ev_2000.csv         data/cartograms/contig_ev_2000.npz        --mode free --init data/cartograms/contig_pop_2000.npz --iters 6 --keep-best
+data/weights/w/ev_2004.csv         data/cartograms/contig_ev_2004.npz        --mode free --init data/cartograms/contig_pop_2004.npz --iters 6 --keep-best
+data/weights/w/gdp_2001.csv        data/cartograms/contig_gdp_2001.npz       --mode free --init data/cartograms/contig_gdp_2008.npz --iters 12 --keep-best
+data/weights/w/gdp_2002.csv        data/cartograms/contig_gdp_2002.npz       --mode free --init data/cartograms/contig_gdp_2008.npz --iters 12 --keep-best
+data/weights/w/gdp_2004.csv        data/cartograms/contig_gdp_2004.npz       --mode free --init data/cartograms/contig_gdp_2008.npz --iters 12 --keep-best
+data/weights/w/gdp_2006.csv        data/cartograms/contig_gdp_2006.npz       --mode free --init data/cartograms/contig_gdp_2008.npz --iters 12 --keep-best
+data/weights/w/edu_2000.csv        data/cartograms/contig_edu_2000.npz       --mode free --init data/cartograms/contig_edu_2008-12.npz --iters 12 --keep-best
+
+# Warm starts from before --keep-best existed, so these hold the last iteration. They come out
+# close to the published maps but not identical, because their start maps have changed a little
+# since. GDP 2008 and 2016 differ more: what they started from wasn't recorded.
+data/weights/w/votes_2008.csv      data/cartograms/contig_votes_2008.npz     --mode free --init data/cartograms/contig_pop_2008.npz --iters 12
+data/weights/w/votes_2016.csv      data/cartograms/contig_votes_2016.npz     --mode free --init data/cartograms/contig_pop_2016.npz --iters 12
+data/weights/w/ev_2008.csv         data/cartograms/contig_ev_2008.npz        --mode free --init data/cartograms/contig_pop_2008.npz --iters 12
+data/weights/w/ev_2012.csv         data/cartograms/contig_ev_2012.npz        --mode free --init data/cartograms/contig_pop_2012.npz --iters 12
+data/weights/w/ev_2016.csv         data/cartograms/contig_ev_2016.npz        --mode free --init data/cartograms/contig_pop_2016.npz --iters 12
+data/weights/w/ev_2020.csv         data/cartograms/contig_ev_2020.npz        --mode free --init data/cartograms/contig_pop_2020.npz --iters 12
+data/weights/w/ev_2024.csv         data/cartograms/contig_ev_2024.npz        --mode free --init data/cartograms/contig_pop_2024.npz --iters 12
+data/weights/w/gdp_2008.csv        data/cartograms/contig_gdp_2008.npz       --mode free --init data/cartograms/contig_pop_2008.npz --iters 12
+data/weights/w/gdp_2010.csv        data/cartograms/contig_gdp_2010.npz       --mode free --init data/cartograms/contig_pop_2010.npz --iters 12
+data/weights/w/gdp_2012.csv        data/cartograms/contig_gdp_2012.npz       --mode free --init data/cartograms/contig_pop_2012.npz --iters 12
+data/weights/w/gdp_2014.csv        data/cartograms/contig_gdp_2014.npz       --mode free --init data/cartograms/contig_pop_2014.npz --iters 12
+data/weights/w/gdp_2016.csv        data/cartograms/contig_gdp_2016.npz       --mode free --init data/cartograms/contig_pop_2016.npz --iters 12
+data/weights/w/gdp_2018.csv        data/cartograms/contig_gdp_2018.npz       --mode free --init data/cartograms/contig_pop_2018.npz --iters 12
+data/weights/w/gdp_2020.csv        data/cartograms/contig_gdp_2020.npz       --mode free --init data/cartograms/contig_pop_2020.npz --iters 12
+data/weights/w/gdp_2022.csv        data/cartograms/contig_gdp_2022.npz       --mode free --init data/cartograms/contig_pop_2022.npz --iters 12
+data/weights/w/gdp_2024.csv        data/cartograms/contig_gdp_2024.npz       --mode free --init data/cartograms/contig_pop_2024.npz --iters 12
+data/weights/w/edu_2008-12.csv     data/cartograms/contig_edu_2008-12.npz    --mode free --init data/cartograms/contig_pop_2010.npz --iters 12
+data/weights/w/edu_2019-23.csv     data/cartograms/contig_edu_2019-23.npz    --mode free --init data/cartograms/contig_pop_2022.npz --iters 12

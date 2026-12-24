@@ -1,0 +1,274 @@
+/// The order in which scipy's cKDTree reports pairs of nearby points.
+///
+/// cKDTree.query_pairs walks pairs of leaves, so two pairs of points come out in an order set by
+/// how the tree split them. This builds the same tree (median splits, 16 points per leaf, the
+/// same selection algorithm as libstdc++'s nth_element) and numbers the leaf pairs in the order
+/// of the same walk.
+namespace native.kdtree
+
+@derive(Copy)
+struct Item { x: f64, y: f64, id: u32 }
+
+/// An inner node splits points lo..hi; a leaf has less = 0 and its number in leaf.
+@derive(Copy)
+struct Node { less: u32, greater: u32, split: f64, by_y: bool, leaf: u32 }
+
+@derive(Copy)
+struct Rect { x0: f64, y0: f64, x1: f64, y1: f64 }
+
+pub struct Tree {
+    items: Vec<Item>
+    nodes: Vec<Node>
+    leaves: u64
+    /// Where each point ended up in the tree's order, and the leaf at each place.
+    place: Vec<u32>
+    leaf_at: Vec<u16>
+    /// turn[a * leaves + b] is when the walk visits leaves a <= b. Unvisited pairs keep old numbers.
+    turn: Vec<u32>
+}
+
+const LEAF: u64 = 16
+
+pub fn Tree.new() -> Tree { Tree { items: [], nodes: [], leaves: 0, place: [], leaf_at: [], turn: [] } }
+
+/// Rebuilds the tree and walks it for all pairs within `reach`.
+pub fn Tree.build(mut t: Tree, x: [f64], y: [f64], reach: f64) {
+    let n: u64 = x.len()
+    t.items.clear()
+    t.nodes.clear()
+    t.leaves = 0
+    for i in 0..n { t.items.push(Item { x: x[i], y: y[i], id: i.to_u32() }) }
+    while t.place.len() < n { t.place.push(0); t.leaf_at.push(0) }
+    let all: Rect = bounds(t.items)
+    let _ = t.grow(0, n)
+    for k in 0..n { t.place[t.items[k].id.to_u64()] = k.to_u32() }
+    while t.turn.len() < t.leaves * t.leaves { t.turn.push(0) }
+    let clock: u32 = 0
+    walk(t.nodes, 0, 0, all, all, reach * reach, t.leaves, mut t.turn, mut clock)
+}
+
+/// A number that sorts pairs of points the way query_pairs lists them.
+@inline(always)
+pub fn Tree.rank(t: Tree, i: u32, j: u32) -> u64 {
+    let p: u64 = t.place[i.to_u64()].to_u64()
+    let q: u64 = t.place[j.to_u64()].to_u64()
+    let a: u64 = std.num.min(p, q)
+    let b: u64 = std.num.max(p, q)
+    t.turn[t.leaf_at[a].to_u64() * t.leaves + t.leaf_at[b].to_u64()].to_u64() << 32 | a << 16 | b
+}
+
+fn bounds(v: [Item]) -> Rect {
+    let (x0, y0, x1, y1) = (v[0].x, v[0].y, v[0].x, v[0].y)
+    for i in v {
+        x1 = if x1 > i.x { x1 } else { i.x }
+        x0 = if x0 < i.x { x0 } else { i.x }
+        y1 = if y1 > i.y { y1 } else { i.y }
+        y0 = if y0 < i.y { y0 } else { i.y }
+    }
+    Rect { x0, y0, x1, y1 }
+}
+
+fn Tree.grow(mut t: Tree, lo: u64, hi: u64) -> u32 {
+    let me: u32 = t.nodes.len().to_u32()
+    t.nodes.push(Node { less: 0, greater: 0, split: 0.0, by_y: false, leaf: 0 })
+    let r: Rect = if hi - lo > LEAF { bounds(t.items[lo..hi]) } else { Rect { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 } }
+    if hi - lo <= LEAF || (r.x0 == r.x1 && r.y0 == r.y1) {
+        for k in lo..hi { t.leaf_at[k] = t.leaves.to_u16() }
+        t.nodes[me.to_u64()].leaf = t.leaves.to_u32()
+        t.leaves += 1
+        return me
+    }
+    let by_y: bool = r.y1 - r.y0 > r.x1 - r.x0
+    let mid: u64 = (hi - lo) / 2
+    if by_y { select(mut t.items[lo..hi], mid, true) } else { select(mut t.items[lo..hi], mid, false) }
+    let split: f64 = if by_y { t.items[lo + mid].y } else { t.items[lo + mid].x }
+    let p: u64 = lo + (if by_y { part(mut t.items[lo..lo + mid], split, true) } else { part(mut t.items[lo..lo + mid], split, false) })
+    if p == lo {
+        // half of the points share the lowest value: they go left, the rest right
+        split = next_up(split)
+        p = lo + part(mut t.items[lo..hi], split, by_y)
+    }
+    let less: u32 = t.grow(lo, p)
+    let greater: u32 = t.grow(p, hi)
+    t.nodes[me.to_u64()] = Node { less, greater, split, by_y, leaf: 0 }
+    me
+}
+
+@inline(always)
+fn key(i: Item, by_y: bool) -> f64 { if by_y { i.y } else { i.x } }
+
+/// The next larger number, C's nextafter towards infinity.
+fn next_up(x: f64) -> f64 {
+    if x == 0.0 { return std.f64.from_bits(1) }
+    std.f64.from_bits(if x > 0.0 { x.to_bits() + 1 } else { x.to_bits() - 1 })
+}
+
+@inline(always)
+fn swap(mut v: [Item], i: u64, j: u64) {
+    let t: Item = v[i]
+    v[i] = v[j]
+    v[j] = t
+}
+
+/// std::partition: moves the items below the pivot to the front and returns how many there are.
+@inline(always)
+fn part(mut v: [Item], pivot: f64, by_y: bool) -> u64 {
+    let a: u64 = 0
+    let b: u64 = v.len()
+    loop {
+        loop {
+            if a == b { return a }
+            if key(v[a], by_y) >= pivot { break }
+            a += 1
+        }
+        b -= 1
+        loop {
+            if a == b { return a }
+            if !(key(v[b], by_y) >= pivot) { break }
+            b -= 1
+        }
+        swap(mut v, a, b)
+        a += 1
+    }
+}
+
+/// std::nth_element as libstdc++ does it.
+@inline(always)
+fn select(mut v: [Item], nth: u64, by_y: bool) {
+    let first: u64 = 0
+    let last: u64 = v.len()
+    let depth: u64 = (63 - last.leading_zeros()) * 2
+    while last - first > 3 {
+        if depth == 0 {
+            heap_select(mut v[first..last], nth + 1 - first, by_y)
+            swap(mut v, first, nth)
+            return
+        }
+        depth -= 1
+        // the median of the second, middle and last item goes first
+        let (a, b, c) = (first + 1, first + (last - first) / 2, last - 1)
+        let (ka, kb, kc) = (key(v[a], by_y), key(v[b], by_y), key(v[c], by_y))
+        let m: u64 = if ka < kb { if kb < kc { b } else if ka < kc { c } else { a } } else if ka < kc { a } else if kb < kc { c } else { b }
+        swap(mut v, first, m)
+        let pivot: f64 = key(v[first], by_y)
+        let i: u64 = first + 1
+        let j: u64 = last
+        loop {
+            while key(v[i], by_y) < pivot { i += 1 }
+            j -= 1
+            while pivot < key(v[j], by_y) { j -= 1 }
+            if i >= j { break }
+            swap(mut v, i, j)
+            i += 1
+        }
+        if i <= nth { first = i } else { last = i }
+    }
+    for i in first + 1..last {
+        let t: Item = v[i]
+        let j: u64 = i
+        while j > first && key(t, by_y) < key(v[j - 1], by_y) { v[j] = v[j - 1]; j -= 1 }
+        v[j] = t
+    }
+}
+
+/// libstdc++'s __heap_select, which nth_element falls back on after too many bad pivots: leaves
+/// the m smallest items in front, as a heap with the largest of them first.
+fn heap_select(mut v: [Item], m: u64, by_y: bool) {
+    if m > 1 {
+        let k: u64 = (m - 2) / 2 + 1
+        while k > 0 {
+            k -= 1
+            let t: Item = v[k]
+            sift(mut v, k, m, t, by_y)
+        }
+    }
+    for i in m..v.len() {
+        if key(v[i], by_y) < key(v[0], by_y) {
+            let t: Item = v[i]
+            v[i] = v[0]
+            sift(mut v, 0, m, t, by_y)
+        }
+    }
+}
+
+/// libstdc++'s __adjust_heap: moves the hole at `top` down to a leaf, then t up from there.
+fn sift(mut v: [Item], top: u64, len: u64, t: Item, by_y: bool) {
+    let hole: u64 = top
+    let c: u64 = top
+    while c < (len - 1) / 2 {
+        c = 2 * (c + 1)
+        if key(v[c], by_y) < key(v[c - 1], by_y) { c -= 1 }
+        v[hole] = v[c]
+        hole = c
+    }
+    if len & 1 == 0 && len >= 2 && c == (len - 2) / 2 {
+        v[hole] = v[2 * c + 1]
+        hole = 2 * c + 1
+    }
+    while hole > top {
+        let up: u64 = (hole - 1) / 2
+        if !(key(v[up], by_y) < key(t, by_y)) { break }
+        v[hole] = v[up]
+        hole = up
+    }
+    v[hole] = t
+}
+
+@inline(always)
+fn square(x: f64) -> f64 { x * x }
+
+@inline(always)
+fn larger(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+/// Numbers the leaf pairs under nodes a and b in the order query_pairs' traverse_checking visits them.
+fn walk(ns: [Node], a: u32, b: u32, r: Rect, s: Rect, limit: f64, leaves: u64, mut turn: [u32], mut clock: u32) {
+    let near: f64 = square(larger(0.0, larger(r.x0 - s.x1, s.x0 - r.x1))) + square(larger(0.0, larger(r.y0 - s.y1, s.y0 - r.y1)))
+    if near > limit { return }
+    let far: f64 = square(larger(r.x1 - s.x0, s.x1 - r.x0)) + square(larger(r.y1 - s.y0, s.y1 - r.y0))
+    if far < limit { walk_all(ns, a, b, leaves, mut turn, mut clock); return }
+    let p: Node = ns[a.to_u64()]
+    let q: Node = ns[b.to_u64()]
+    if p.less == 0 && q.less == 0 {
+        turn[p.leaf.to_u64() * leaves + q.leaf.to_u64()] = clock
+        clock += 1
+    } else if p.less == 0 {
+        walk(ns, a, q.less, r, below(s, q), limit, leaves, mut turn, mut clock)
+        walk(ns, a, q.greater, r, above(s, q), limit, leaves, mut turn, mut clock)
+    } else if q.less == 0 {
+        walk(ns, p.less, b, below(r, p), s, limit, leaves, mut turn, mut clock)
+        walk(ns, p.greater, b, above(r, p), s, limit, leaves, mut turn, mut clock)
+    } else {
+        walk(ns, p.less, q.less, below(r, p), below(s, q), limit, leaves, mut turn, mut clock)
+        walk(ns, p.less, q.greater, below(r, p), above(s, q), limit, leaves, mut turn, mut clock)
+        if a != b { walk(ns, p.greater, q.less, above(r, p), below(s, q), limit, leaves, mut turn, mut clock) }
+        walk(ns, p.greater, q.greater, above(r, p), above(s, q), limit, leaves, mut turn, mut clock)
+    }
+}
+
+/// The same for nodes that are entirely in reach of each other, which scipy walks in another order.
+fn walk_all(ns: [Node], a: u32, b: u32, leaves: u64, mut turn: [u32], mut clock: u32) {
+    let p: Node = ns[a.to_u64()]
+    let q: Node = ns[b.to_u64()]
+    if p.less == 0 {
+        if q.less == 0 {
+            turn[p.leaf.to_u64() * leaves + q.leaf.to_u64()] = clock
+            clock += 1
+        } else {
+            walk_all(ns, a, q.less, leaves, mut turn, mut clock)
+            walk_all(ns, a, q.greater, leaves, mut turn, mut clock)
+        }
+    } else if a == b {
+        walk_all(ns, p.less, p.less, leaves, mut turn, mut clock)
+        walk_all(ns, p.less, p.greater, leaves, mut turn, mut clock)
+        walk_all(ns, p.greater, p.greater, leaves, mut turn, mut clock)
+    } else {
+        walk_all(ns, p.less, b, leaves, mut turn, mut clock)
+        walk_all(ns, p.greater, b, leaves, mut turn, mut clock)
+    }
+}
+
+@inline(always)
+fn below(r: Rect, n: Node) -> Rect { if n.by_y { Rect { x0: r.x0, y0: r.y0, x1: r.x1, y1: n.split } } else { Rect { x0: r.x0, y0: r.y0, x1: n.split, y1: r.y1 } } }
+
+@inline(always)
+fn above(r: Rect, n: Node) -> Rect { if n.by_y { Rect { x0: r.x0, y0: n.split, x1: r.x1, y1: r.y1 } } else { Rect { x0: n.split, y0: r.y0, x1: r.x1, y1: r.y1 } } }
