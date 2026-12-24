@@ -1,0 +1,283 @@
+namespace map
+
+/// Fills circles in order, each with its own colour and opacity. `c` holds every x, then every y, then every radius.
+/// Each row is cut into thin slices whose ends are exact, so even dots smaller than a pixel get the right weight.
+@overflow(wrap)
+pub fn fill_circles(
+    v: View, a: [f32], b: [f32], color: [u32], alpha: [f32], mut f: [f32], mut s: [f32], mut touched: [u64], mut dst: [u32],
+    w: u32, h: u32,
+) {
+    let n: u64 = color.len()
+    let right: f32 = (w - 2).to_f32()
+    for i in 0..n {
+        if alpha[i] <= 0.001 { continue }
+        let r: f32 = (a[2 * n + i] + (b[2 * n + i] - a[2 * n + i]) * v.e) * v.k
+        if r < 0.05 { continue }
+        let x: f32 = (a[i] + (b[i] - a[i]) * v.e) * v.k + v.x
+        let y: f32 = (a[n + i] + (b[n + i] - a[n + i]) * v.e) * v.k + v.y
+        if x + r <= 1.0 || x - r >= right || y + r <= 0.0 || y - r >= h.to_f32() { continue }
+        let x0: i32 = std.f32.max(0.0, x - r).to_i32()
+        let x1: i32 = std.f32.min(right, x + r).to_i32() + 2
+        let y0: i32 = std.f32.max(0.0, y - r).to_i32()
+        let y1: i32 = std.f32.min((h - 1).to_f32(), y + r).to_i32() + 1
+        let sh: u32 = 2
+        while ((x1 - x0) >> sh.to_i32()) >= 63 { sh += 1 }
+        let mask: i32 = (1 << sh.to_i32()) - 1
+        let bw: i32 = (x1 - x0 + mask) & ~mask
+        let bx: i32 = if x0 + bw > w.to_i32() { w.to_i32() - bw } else { x0 }
+        let slices: i32 = if r < 2.0 { 16 } else if r < 12.0 { 8 } else { 4 }
+        let thick: f32 = 1.0 / slices.to_f32()
+        let paint: Paint = Paint.of(color[i], alpha[i])
+        for row in y0..y1 {
+            let t: u64 = 0
+            for j in 0..slices {
+                let dy: f32 = row.to_f32() + (j.to_f32() + 0.5) * thick - y
+                let q: f32 = r * r - dy * dy
+                if q <= 0.0 { continue }
+                let half: f32 = q.sqrt()
+                t |= end(mut f, x - half - bx.to_f32(), right - bx.to_f32(), thick, sh)
+                t |= end(mut f, x + half - bx.to_f32(), right - bx.to_f32(), 0.0 - thick, sh)
+            }
+            let l: u64 = (row * w.to_i32() + bx).to_u64()
+            resolve(mut f[0..bw.to_u64()], mut s[0..bw.to_u64()], mut dst[l..l + bw.to_u64()], t, sh, paint, 0.0)
+        }
+    }
+}
+
+/// Starts (or with a negative `thick`, ends) a slice at `x`, and says which blocks that touched.
+@inline(always) @overflow(wrap)
+priv fn end(mut f: [f32], x: f32, most: f32, thick: f32, sh: u32) -> u64 {
+    let p: f32 = std.f32.min(most, std.f32.max(0.0, x))
+    let i: u32 = p.to_u32()
+    let part: f32 = (p - i.to_f32()) * thick
+    f[i.to_u64()] += thick - part
+    f[i.to_u64() + 1] += part
+    let one: u64 = 1
+    (one << (i >> sh).to_u64()) | (one << ((i + 1) >> sh).to_u64())
+}
+
+/// Draws the outlines of circles into the line buffer, `2 * half` wide. Circles smaller than `least` pixels are left out,
+/// as are those with `alpha` under one half. Radii move from `ra` to `rb` with the circles.
+@overflow(wrap)
+pub fn trace_circles(
+    v: View, a: [f32], b: [f32], ra: [f32], rb: [f32], alpha: [f32], half: f32, least: f32, mut s: [f32], mut touched: [u64],
+    w: u32, h: u32, sh: u32,
+) {
+    let n: u64 = alpha.len()
+    let reach: f32 = half + 0.5
+    let rim: simd<f32, 4> = std.simd.f32x4.splat(reach)
+    let most: simd<f32, 4> = std.simd.f32x4.splat(std.f32.min(1.0, 2.0 * half))
+    let zero: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    for i in 0..n {
+        if alpha[i] < 0.5 { continue }
+        let r: f32 = (ra[i] + (rb[i] - ra[i]) * v.e) * v.k
+        if r <= least { continue }
+        let x: f32 = (a[i] + (b[i] - a[i]) * v.e) * v.k + v.x
+        let y: f32 = (a[n + i] + (b[n + i] - a[n + i]) * v.e) * v.k + v.y
+        let far: f32 = r + reach
+        if x + far <= 0.0 || y + far <= 0.0 || x - far >= (w - 4).to_f32() || y - far >= h.to_f32() { continue }
+        let ya: i32 = std.f32.max(0.0, y - far + 0.5).to_i32()
+        let yb: i32 = std.f32.min(h.to_f32(), y + far + 0.5).to_i32()
+        let vr: simd<f32, 4> = std.simd.f32x4.splat(r)
+        for row in ya..yb {
+            let dy: f32 = row.to_f32() + 0.5 - y
+            let out: f32 = std.f32.max(0.0, far * far - dy * dy).sqrt()
+            let near: f32 = r - reach
+            let hole: f32 = if near > 0.0 && near * near > dy * dy { (near * near - dy * dy).sqrt() } else { 0.0 }
+            // two stretches, left and right of the hole, or one when it is too small to matter
+            let split: bool = hole > 3.0
+            for part in 0..2 {
+                let lo: f32 = if part == 0 { x - out } else { x + hole - 0.5 }
+                let hi: f32 = if part == 0 && split { x - hole + 0.5 } else { x + out }
+                if part == 1 && !split { continue }
+                let p: i32 = std.f32.max(0.0, lo + 0.5).to_i32()
+                let q: i32 = std.f32.max(0.0, std.f32.min((w - 4).to_f32(), hi + 0.5)).to_i32()
+                if p >= q { continue }
+                mark(mut touched, sh, row, p, q)
+                let px: f32 = p.to_f32() + 0.5 - x
+                let dx: simd<f32, 4> = std.simd.f32x4.from_array([px, px + 1.0, px + 2.0, px + 3.0])
+                let dd: simd<f32, 4> = std.simd.f32x4.splat(dy * dy)
+                let o: u64 = (row * w.to_i32() + p).to_u64()
+                while p < q {
+                    let d: simd<f32, 4> = root(dx * dx + dd) - vr
+                    let c: simd<f32, 4> = std.simd.f32x4.min(rim - std.simd.f32x4.max(d, zero - d), most)
+                    std.simd.f32x4.store_slice(std.simd.f32x4.max(std.simd.f32x4.load_slice(s, o), c), mut s, o)
+                    dx = dx + std.simd.f32x4.splat(4.0)
+                    o += 4
+                    p += 4
+                }
+            }
+        }
+    }
+}
+
+/// Overlapping circles that mix where they cross: a pixel's colour is `lut` at the vote-weighted average of the values
+/// of every circle covering it, each circle spreading its votes evenly over its area. Adds up the weights.
+/// All steps are in the order and precision of the JavaScript version in render.js, so both give the same bytes.
+@overflow(wrap)
+pub fn blend_add(
+    c: [f32], votes: [f32], value: [f64], none: [f32], alpha: [f64], s: f64, k: f64, ox: f64, oy: f64, scale: f64,
+    mut acc_r: [f32], mut acc_v: [f32], mut acc_n: [f32], w: u32, h: u32,
+) {
+    let n: u64 = votes.len()
+    let wf: f64 = w.to_f64()
+    let hf: f64 = h.to_f64()
+    for i in 0..n {
+        let r: f64 = c[2 * n + i].to_f64() * s
+        if r < 0.05 { continue }
+        let cx: f64 = (c[i].to_f64() * k + ox) * scale
+        let cy: f64 = (c[n + i].to_f64() * k + oy) * scale
+        let y0: f64 = std.f64.max(0.0, (cy - r - 1.0).floor())
+        let y1: f64 = std.f64.min(hf - 1.0, (cy + r + 1.0).ceil())
+        if y0 > y1 || cx + r < 0.0 || cx - r > wf { continue }
+        let hh: f64 = alpha[i]
+        if hh <= 0.001 { continue }
+        let dens: f64 = votes[i].to_f64() / (3.141592653589793 * r * r)
+        let rd: f64 = dens * value[i]
+        let nn: f64 = none[i].to_f64()
+        let weighs: bool = nn < 1.0
+        // what each pixel well inside the circle gets
+        let q1: f64 = hh * (1.0 - nn)
+        let v1: f64 = q1 * dens
+        let r1: f64 = q1 * rd
+        for y in y0.to_i32()..y1.to_i32() + 1 {
+            let dy: f64 = y.to_f64() + 0.5 - cy
+            let half: f64 = std.f64.max(0.0, (r + 1.0) * (r + 1.0) - dy * dy).sqrt()
+            let xa: f64 = std.f64.max(0.0, (cx - half).floor())
+            let xb: f64 = std.f64.min(wf - 1.0, (cx + half).ceil())
+            if xa > xb { continue }
+            let x: i32 = xa.to_i32()
+            let last: i32 = xb.to_i32()
+            let row: i32 = y * w.to_i32()
+            // pixels in from..to are covered completely
+            let inner: f64 = (r - 0.501) * (r - 0.501) - dy * dy
+            let from: i32 = last + 1
+            let to: i32 = last + 1
+            if r > 0.501 && inner > 0.0 {
+                let reach: f64 = inner.sqrt()
+                let p: i32 = std.f64.max(xa, (cx - reach - 0.5).ceil()).to_i32()
+                let q: i32 = std.f64.min(xb, (cx + reach - 0.5).floor()).to_i32() + 1
+                if q > p {
+                    from = p
+                    to = q
+                }
+            }
+            while x <= last {
+                if x == from {
+                    let o: u64 = (row + x).to_u64()
+                    let e: u64 = (row + to).to_u64()
+                    if weighs {
+                        add_all(mut acc_v[o..e], v1)
+                        add_all(mut acc_r[o..e], r1)
+                    }
+                    cover_all(mut acc_n[o..e], hh)
+                    x = to
+                    continue
+                }
+                let dx: f64 = x.to_f64() + 0.5 - cx
+                let a: f64 = std.f64.min(1.0, std.f64.max(0.0, r - (dx * dx + dy * dy).sqrt() + 0.5))
+                let o: u64 = (row + x).to_u64()
+                x += 1
+                if a <= 0.0 { continue }
+                if weighs {
+                    let q: f64 = a * hh * (1.0 - nn)
+                    acc_v[o] = (acc_v[o].to_f64() + q * dens).to_f32()
+                    acc_r[o] = (acc_r[o].to_f64() + q * rd).to_f32()
+                }
+                acc_n[o] = std.f64.min(1.0, acc_n[o].to_f64() + a * hh).to_f32()
+            }
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn add_all(mut acc: [f32], v: f64) {
+    let two: simd<f64, 2> = std.simd.f64x2.splat(v)
+    let i: u64 = 0
+    while i + 2 <= acc.len() {
+        let t: [f64; 2] = std.simd.f64x2.to_array(std.simd.f64x2.from_array([acc[i].to_f64(), acc[i + 1].to_f64()]) + two)
+        acc[i] = t[0].to_f32()
+        acc[i + 1] = t[1].to_f32()
+        i += 2
+    }
+    if i < acc.len() { acc[i] = (acc[i].to_f64() + v).to_f32() }
+}
+
+@inline(always) @overflow(wrap)
+priv fn cover_all(mut acc: [f32], v: f64) {
+    if v >= 1.0 {
+        let one: simd<f32, 4> = std.simd.f32x4.splat(1.0)
+        let i: u64 = 0
+        while i + 4 <= acc.len() {
+            std.simd.f32x4.store_slice(one, mut acc, i)
+            i += 4
+        }
+        while i < acc.len() {
+            acc[i] = 1.0
+            i += 1
+        }
+        return
+    }
+    for i in 0..acc.len() { acc[i] = std.f64.min(1.0, acc[i].to_f64() + v).to_f32() }
+}
+
+/// Turns the weights into RGBA pixels (not multiplied by their opacity) and clears them.
+@overflow(wrap)
+pub fn blend_pixels(mut acc_r: [f32], mut acc_v: [f32], mut acc_n: [f32], lut: [u32], none: u32, mut out: [u32]) {
+    let steps: f64 = (lut.len() - 1).to_f64()
+    let zero: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    // Inside a circle every pixel has the same weights, so the last answer usually still fits.
+    let r: f32 = 0.0
+    let v: f32 = 0.0
+    let n: f32 = 0.0
+    let px: u32 = 0
+    let o: u64 = 0
+    while o < out.len() {
+        if o + 4 <= out.len() && std.simd.boolx4.all(std.simd.f32x4.load_slice(acc_n, o) == zero) {
+            std.simd.u32x4.store_slice(std.simd.u32x4.splat(0), mut out, o)
+            o += 4
+            continue
+        }
+        let end: u64 = if o + 4 < out.len() { o + 4 } else { out.len() }
+        while o < end {
+            let r1: f32 = acc_r[o]
+            let v1: f32 = acc_v[o]
+            let n1: f32 = acc_n[o]
+            if r1 != r || v1 != v || n1 != n {
+                r = r1
+                v = v1
+                n = n1
+                px = 0
+                if n > 0.0 {
+                    let rgb: u32 = none
+                    if v > 0.0 { rgb = lut[(r.to_f64() / v.to_f64() * steps + 0.5).floor().to_u64()] }
+                    px = rgb | ((255.0 * n.to_f64() + 0.5).floor().to_u32() << 24)
+                }
+            }
+            out[o] = px
+            acc_r[o] = 0.0
+            acc_v[o] = 0.0
+            acc_n[o] = 0.0
+            o += 1
+        }
+    }
+}
+
+/// Paints pixels from `blend_pixels` over `dst`.
+@overflow(wrap)
+pub fn blend_over(src: [u32], mut dst: [u32]) {
+    for o in 0..src.len() {
+        let p: u32 = src[o]
+        let a: u32 = p >> 24
+        if a == 0 { continue }
+        if a == 255 {
+            dst[o] = p
+            continue
+        }
+        let q: u32 = a + (a >> 7)
+        let d: u32 = dst[o]
+        let rb: u32 = (((d & 0x00ff00ff) * (256 - q) + (p & 0x00ff00ff) * q + 0x00800080) >> 8) & 0x00ff00ff
+        let g: u32 = (((d & 0x0000ff00) * (256 - q) + (p & 0x0000ff00) * q + 0x00008000) >> 8) & 0x0000ff00
+        dst[o] = rb | g | 0xff000000
+    }
+}

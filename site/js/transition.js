@@ -9,7 +9,9 @@ import {
   regionBox,
   ringExpanded,
   scene,
+  shapes,
   st,
+  Tween,
   visFor,
   wkeyFor,
 } from './state.js';
@@ -83,15 +85,13 @@ export async function transitionTo() {
   const cam = moveCam ? camPath(camFrom, camOf(fitBox(box || D.bbox), viewTo)) : null;
   const finish = () => {
     scene.disp =
-      L.type === 'circ'
-        ? { type: 'circ', c: L.c.slice(), overlap: L.overlap ? 1 : 0 }
-        : { type: 'shape', pos: L.pos.slice() };
+      L.type === 'circ' ? { type: 'circ', c: L.c.slice(), overlap: L.overlap ? 1 : 0 } : shapes(new Tween(L.pos));
     scene.dispL = L;
-    scene.lineShared = L.shared || null;
+    scene.lines = L.shared ? new Tween(L.shared) : null;
     scene.ringC = cmp && cmp.kind === 'ring' ? cmp.r : null;
     scene.outl = cmp && cmp.kind === 'outline' ? cmp : null;
     scene.ringAlpha = cmp ? 1 : 0;
-    scene.ringE = null;
+    scene.ringMove = null;
     scene.animating = false;
     scene.vis = V;
     scene.region = st.region;
@@ -124,7 +124,7 @@ export async function transitionTo() {
     fVis = scene.vis ? scene.vis.slice() : new Float32Array(NC).fill(1),
     tVis = V || new Float32Array(NC).fill(1),
     fades = !!(scene.vis || V);
-  let mode, fromC, toC, fromP, toP, fromOv, toOv;
+  let mode, fromC, toC, fromOv, toOv;
   if (scene.disp.type === 'circ' && L.type === 'circ') {
     mode = 'circ';
     fromC = scene.disp.c.slice();
@@ -133,9 +133,8 @@ export async function transitionTo() {
     toOv = L.overlap ? 1 : 0;
   } else {
     mode = 'shape';
-    fromP = scene.disp.type === 'circ' ? expandCircles(scene.disp.c) : scene.disp.pos.slice();
-    toP = L.type === 'circ' ? expandCircles(L.c) : L.pos;
-    scene.disp = { type: 'shape', pos: fromP.slice() };
+    const from = scene.disp.type === 'circ' ? expandCircles(scene.disp.c) : scene.disp.pos;
+    scene.disp = shapes(new Tween(from, L.type === 'circ' ? expandCircles(L.c) : L.pos));
   }
   // how the comparison lines travel: radii lerp (circle->circle), vertex morph (county circles <-> county outlines), else cross-fade
   const newRing = cmp && cmp.kind === 'ring' ? cmp.r : null;
@@ -165,20 +164,21 @@ export async function transitionTo() {
   }
   const lineFrom = scene.lineShared,
     lineTo = L.shared || null;
-  let lp = null,
-    rr = null;
+  let rr = null;
   const t0 = performance.now(),
     dur = sameLayout ? (moveCam ? 800 : 450) : 950;
   scene.animating = true;
+  scene.lines = lineFrom || lineTo ? new Tween(lineFrom || lineTo, lineTo || lineFrom) : null;
   if (fades) scene.vis = fVis.slice();
   if (rmode === 'morph') {
     scene.ringC = null;
     scene.outl = null;
-    scene.ringE = fromRE.slice();
+    scene.ringMove = new Tween(fromRE, toRE);
   }
   const step = now => {
     if (my !== animId) return;
-    const tt = Math.min(1, (now - t0) / dur),
+    // a frame's timestamp can be from just before the start
+    const tt = Math.min(1, Math.max(0, (now - t0) / dur)),
       e = ease(tt);
     lerpArr(fT, A.t, e, scene.colT);
     lerpArr(fN, A.n, e, scene.colN);
@@ -187,18 +187,14 @@ export async function transitionTo() {
     if (mode === 'circ') {
       lerpArr(fromC, toC, e, scene.disp.c);
       scene.disp.overlap = fromOv + (toOv - fromOv) * e;
-    } else lerpArr(fromP, toP, e, scene.disp.pos);
+    } else scene.disp.move.at = e;
     scene.lineAlpha = fLine + (toLine - fLine) * e;
     if (fades) lerpArr(fVis, tVis, e, scene.vis);
     if (moveCam) {
       app.fit = cam(e);
       app.view = { k: 1, x: 0, y: 0 };
     }
-    if (lineFrom && lineTo && lineFrom !== lineTo) {
-      if (!lp) lp = new Float32Array(lineTo.length);
-      lerpArr(lineFrom, lineTo, e, lp);
-      scene.lineShared = lp;
-    } else scene.lineShared = lineTo || lineFrom;
+    if (scene.lines) scene.lines.at = e;
     if (rmode === 'radii') {
       if (!rr) rr = new Float32Array(NC);
       scene.ringC = lerpArr(fRing, newRing, e, rr);
@@ -207,7 +203,7 @@ export async function transitionTo() {
       scene.outl = cmp;
       scene.ringAlpha = 1;
     } else if (rmode === 'morph') {
-      lerpArr(fromRE, toRE, e, scene.ringE);
+      scene.ringMove.at = e;
       scene.ringAlpha = 1;
     } else {
       scene.ringAlpha = cmp ? Math.max(0, (tt - 0.7) / 0.3) : fRingA * Math.max(0, 1 - tt * 3);

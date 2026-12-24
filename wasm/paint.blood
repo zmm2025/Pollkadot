@@ -1,0 +1,132 @@
+namespace map
+
+/// The same 128 bits read as integers. The optimizer turns the round trip into nothing.
+@inline(always)
+pub fn bits(v: simd<f32, 4>) -> simd<u32, 4> {
+    let t: [u8; 16] = [0; 16]
+    std.simd.f32x4.store(v, mut t, 0)
+    std.simd.u32x4.load(t, 0)
+}
+
+/// The square root of each lane, to within 0.2%: close enough for distances of a few pixels, and one step for all 4 lanes.
+@inline(always) @overflow(wrap)
+pub fn root(x: simd<f32, 4>) -> simd<f32, 4> {
+    let guess: simd<u32, 4> = std.simd.u32x4.splat(0x5f3759df) - (bits(x) >> std.simd.u32x4.splat(1))
+    let t: [u8; 16] = [0; 16]
+    std.simd.u32x4.store(guess, mut t, 0)
+    let y: simd<f32, 4> = std.simd.f32x4.load(t, 0)
+    x * y * (std.simd.f32x4.splat(1.5) - std.simd.f32x4.splat(0.5) * x * y * y)
+}
+
+/// Coverage 0..1 per pixel as whole 256ths.
+@inline(always)
+pub fn weights(c: simd<f32, 4>) -> simd<u32, 4> {
+    // Adding 1.5 * 2^23 leaves the rounded integer in the low bits.
+    bits(c * std.simd.f32x4.splat(256.0) + std.simd.f32x4.splat(12582912.0)) & std.simd.u32x4.splat(0x1ff)
+}
+
+/// A colour ready to be painted over opaque RGBA pixels.
+@derive(Copy)
+pub struct Paint {
+    px: simd<u32, 4>
+    rb: simd<u32, 4>
+    ag: simd<u32, 4>
+    alpha: simd<f32, 4>
+}
+
+@inline(always)
+pub fn Paint.of(color: u32, alpha: f32) -> Paint {
+    Paint {
+        px: std.simd.u32x4.splat(color)
+        rb: std.simd.u32x4.splat(color & 0x00ff00ff)
+        ag: std.simd.u32x4.splat((color >> 8) & 0x00ff00ff)
+        alpha: std.simd.f32x4.splat(alpha)
+    }
+}
+
+/// Paints 4 pixels, `q` / 256 opaque.
+@inline(always) @overflow(wrap)
+pub fn Paint.over(p: Paint, mut d: [u32], i: u64, q: simd<u32, 4>) {
+    let m: simd<u32, 4> = std.simd.u32x4.splat(0x00ff00ff)
+    let half: simd<u32, 4> = std.simd.u32x4.splat(0x00800080)
+    let eight: simd<u32, 4> = std.simd.u32x4.splat(8)
+    let o: simd<u32, 4> = std.simd.u32x4.load_slice(d, i)
+    let r: simd<u32, 4> = std.simd.u32x4.splat(256) - q
+    let rb: simd<u32, 4> = (((o & m) * r + p.rb * q + half) >> eight) & m
+    let ag: simd<u32, 4> = (((o >> eight) & m) * r + p.ag * q + half) & ~m
+    std.simd.u32x4.store_slice(rb | ag, mut d, i)
+}
+
+/// Turns one row of a shape's buffers into coverage, paints it over `d` and clears it.
+/// `f` holds differences whose running sum is the fill's coverage, `s` the outline's coverage, at most `cap`.
+/// `touched` has a bit for each block of `1 << sh` pixels where either holds something.
+@overflow(wrap)
+pub fn resolve(mut f: [f32], mut s: [f32], mut d: [u32], touched: u64, sh: u32, paint: Paint, cap: f32) {
+    let one: simd<f32, 4> = std.simd.f32x4.splat(1.0)
+    let zero: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    let most: simd<f32, 4> = std.simd.f32x4.splat(cap)
+    let full: simd<u32, 4> = std.simd.u32x4.splat(256)
+    let sum: simd<f32, 4> = zero
+    let at: u64 = 0
+    let left: u64 = touched
+    while left != 0 {
+        let b: u64 = std.u64.trailing_zeros(left) << sh.to_u64()
+        left &= left - 1
+        if at < b {
+            // No edges here, so the coverage stays what it was.
+            let q: simd<u32, 4> = weights(std.simd.f32x4.min(std.simd.f32x4.max(sum, zero - sum), one) * paint.alpha)
+            let level: u32 = std.simd.u32x4.lane(q, 0)
+            if level == 256 {
+                while at < b {
+                    std.simd.u32x4.store_slice(paint.px, mut d, at)
+                    at += 4
+                }
+            } else if level != 0 {
+                while at < b {
+                    paint.over(mut d, at, q)
+                    at += 4
+                }
+            }
+        }
+        let e: u64 = b + (1 << sh.to_u64())
+        at = b
+        while at < e {
+            let a: [f32; 4] = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(f, at))
+            let v: simd<f32, 4> = std.simd.f32x4.from_array(a) + std.simd.f32x4.from_array([0.0, a[0], a[1], a[2]])
+            let w: [f32; 4] = std.simd.f32x4.to_array(v)
+            v = v + std.simd.f32x4.from_array([0.0, 0.0, w[0], w[1]]) + sum
+            sum = std.simd.f32x4.splat(std.simd.f32x4.lane(v, 3))
+            let g: simd<f32, 4> = std.simd.f32x4.min(std.simd.f32x4.max(v, zero - v), one) * paint.alpha
+            let h: simd<f32, 4> = std.simd.f32x4.min(std.simd.f32x4.load_slice(s, at), most) * paint.alpha
+            let q: simd<u32, 4> = weights(one - (one - g) * (one - h))
+            std.simd.f32x4.store_slice(zero, mut f, at)
+            std.simd.f32x4.store_slice(zero, mut s, at)
+            if std.simd.boolx4.all(q == full) { std.simd.u32x4.store_slice(paint.px, mut d, at) }
+            else { paint.over(mut d, at, q) }
+            at += 4
+        }
+    }
+}
+
+/// Paints everything drawn into the line buffer in one colour, and clears it.
+@overflow(wrap)
+pub fn ink(mut s: [f32], mut touched: [u64], mut d: [u32], w: u32, sh: u32, color: u32, alpha: f32) {
+    let one: simd<f32, 4> = std.simd.f32x4.splat(1.0)
+    let zero: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    let paint: Paint = Paint.of(color, alpha)
+    for y in 0..touched.len() {
+        let left: u64 = touched[y]
+        touched[y] = 0
+        while left != 0 {
+            let at: u64 = y * w.to_u64() + (std.u64.trailing_zeros(left) << sh.to_u64())
+            left &= left - 1
+            let e: u64 = at + (1 << sh.to_u64())
+            while at < e {
+                let c: simd<f32, 4> = std.simd.f32x4.min(std.simd.f32x4.load_slice(s, at), one)
+                std.simd.f32x4.store_slice(zero, mut s, at)
+                paint.over(mut d, at, weights(c * paint.alpha))
+                at += 4
+            }
+        }
+    }
+}

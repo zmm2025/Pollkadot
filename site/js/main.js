@@ -6,6 +6,7 @@ import './aux-drag.js';
 import * as data from './data.js';
 import * as transition from './transition.js';
 import * as render from './render.js';
+import * as motion from './motion.js';
 import * as legend from './legend.js';
 import * as exporter from './export.js';
 import * as interaction from './interaction.js';
@@ -13,6 +14,7 @@ import * as ui from './ui.js';
 import { app, scene, st } from './state.js';
 import { D, loadCoreData, loadPlaces } from './data.js';
 import { resizeMap } from './render.js';
+import { startMotion } from './motion.js';
 import { drawLegend } from './legend.js';
 import { chipFades, pick, readHash } from './ui.js';
 import { updateTip } from './interaction.js';
@@ -21,7 +23,7 @@ import { updateTip } from './interaction.js';
 // (`app`, then `scene`) or any exported value, e.g. `pollkadot.disp` or `pollkadot.go()`. Only `app` and `scene`
 // fields can be assigned, e.g. `pollkadot.view = { k: 1, x: 0, y: 0 }`.
 const stores = [app, scene];
-const modules = [state, color, format, data, transition, render, legend, exporter, interaction, ui];
+const modules = [state, color, format, data, transition, render, motion, legend, exporter, interaction, ui];
 window.pollkadot = new Proxy(
   {},
   {
@@ -65,6 +67,7 @@ try {
       const h = readHash(location.hash.slice(1));
       if (h.contest && (h.contest !== st.contest || h.region !== st.region)) pick(h.contest, h.region);
     });
+    startMotion();
     // Cities are extra detail for the tooltip, so a failed load only leaves them out.
     loadPlaces().then(
       () => app.sel >= 0 && updateTip(),

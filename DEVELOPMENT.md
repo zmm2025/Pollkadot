@@ -33,11 +33,14 @@ site/                      ← deployed as-is to GitHub Pages
   favicon.svg
   css/styles.css
   js/                      ← app code as layered ES modules (see "How the app works")
+  map.wasm                 ← drawing kernel, built from wasm/ (see BLOOD.md)
   data/core.bin            ← gzip JSON: contests, results, metrics, topology, scales
   data/v/*.bin             ← gzip Int16 delta-encoded vertex arrays, one per shape variant
   data/c/*.bin             ← gzip circle layouts (packed/Dorling), per metric × year
   data/places.bin          ← gzip JSON: largest cities per county and state, for the tooltip
   CNAME, .nojekyll
+wasm/                      ← Blood source of site/map.wasm, and its tests
+scripts/build-wasm.mjs     ← builds site/map.wasm and checks that it matches its source
 scripts/preview.py         ← local dev server: opens the browser, exits when the tab closes
 scripts/check-import-cycles.mjs ← fails if site/js modules import each other in a loop
 scripts/capture.mjs        ← before/after screenshots of a ref and the working tree (npm run capture)
@@ -138,12 +141,16 @@ The code is a set of ES modules. `index.html` loads only `main.js`, which import
 | | `export.js` | PNG export |
 | features | `interaction.js` | map tooltips, hit testing, pan/pinch/wheel zoom |
 | | `legend.js` | the vote-share curve, range selection, snapping and scale zoom |
-| drawing | `render.js` | the map canvas and fitting the map around the overlays, Canvas drawing, path caches, the contiguous-mode extent bitmap |
+| drawing | `render.js` | the map canvas and fitting the map around the overlays, Canvas drawing, path caches, the contiguous-mode extent bitmap, descriptions of moving frames |
+| | `motion.js` | the paint workers: hands them moving frames in rows, keeps large arrays there, collects the pictures |
 | state | `state.js` | settings (`st`), shared state (`app`), what's on screen (`scene`), county/state unit helpers, comparison rings and outlines |
 | basics | `data.js` | loading `core.bin`, vertex decoding, circle/cartogram layouts, shared-arc geometry and state structures |
 | | `color.js` | OKLab math and the blue–red color lookup table |
 | | `format.js` | number and label formatting |
 | | `aux-drag.js` | context-menu suppression after right/middle-button drags |
+| | `kernel.js` | loads `map.wasm` and hands out its memory |
+| worker | `paint-worker.js` | runs in each paint worker, not on the page |
+| | `painter.js` | draws rows of a described frame with the kernel; the frame format is documented at its top |
 
 A lower module never calls up. When something low-level needs to trigger something higher up, the higher module does the coordinating. For example, `render.js` only resizes the map, and `main.js` resizes the map, the chip row's edge fades and the curve. Likewise, `go()` lives in `ui.js` because it refreshes the controls before starting the animation.
 
@@ -161,7 +168,8 @@ Code is formatted with Prettier (`npm run format`, settings in `.prettierrc.json
 - **Loading**: `getBin(path)` fetches a `.bin` and gunzips it with `DecompressionStream`. `core.bin` loads first, then shape variants and circle layouts load lazily when needed. `places.bin` (the tooltip's city list) loads after the first map is drawn; until it arrives, or if it fails, the tooltip just has no city list.
 - **Geometry**: one shared-arc topology. Each variant (geographic or a contiguous cartogram) is just a vertex array on the same arcs, so morphing is a per-vertex lerp. Simplification is the union of DP masks across all variants, so every variant uses the same point set.
 - **Projection**: Census Albers USA (d3-style composite), precomputed in the pipeline.
-- **Rendering**: Canvas2D.
+- **Rendering**: Canvas2D for the still map, and the drawing kernel in workers while it moves.
+  - **In motion** (transitions, panning, zooming), `draw()` describes the frame (`describeFrame`) and the paint workers draw it with `map.wasm`. `paintScene` and `describeFrame` must stay in step: whatever one draws, the other has to draw too. Without workers, WebAssembly or SIMD, `motionReady()` stays false and `paintScene` draws moving frames as well, with the cheaper paths below. See [BLOOD.md](BLOOD.md).
   - `renderBase`/`paintScene(k, part)` draws fills grouped by color into cached `Path2D`s (`groupPaths`), then white lines.
   - In contiguous mode, panning and zooming reuse a whole-map extent bitmap for fills (`buildExtent`/`EXT`) and stroke lines live, so the bitmap never drifts out of alignment.
   - **Circles in place** blends overlaps per pixel in OKLab, weighted by votes (`drawCirclesBlended`, lower resolution while interacting).
@@ -181,6 +189,8 @@ The tests use Playwright (Chromium) against a local server, by default `http://l
 npm install && npx playwright install chromium
 npm run serve &
 npm run check:imports # no import loops between modules
+npm run check:wasm    # site/map.wasm matches its source in wasm/
+npm run test:wasm     # the drawing kernel against the original JavaScript, byte for byte
 npm test              # sweep.js: every contest × metric × shape × rings × color × granularity, single states; screenshots → build/sweep/
 npm run test:pan      # pantest.js: pan/zoom frame times, cursor, context-menu suppression
 npm run test:export   # exptest.js: PNG export and download

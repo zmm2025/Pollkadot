@@ -53,12 +53,18 @@ export const scene = {
   colN: null, // per-county "no data" amount
   colV: null, // per-county two-party votes
   winnerness: 0, // 0 = vote-share colors, 1 = winner colors
-  lineShared: null, // vertex array for county/state lines in contiguous mode
+  lines: null, // vertex positions for county/state lines in contiguous mode, as a Tween
+  get lineShared() {
+    return this.lines && this.lines.now;
+  },
   lineAlpha: 0,
   ringC: null, // comparison ring radii (circle layouts)
   ringAlpha: 0,
   outl: null, // comparison outlines (contiguous layout)
-  ringE: null, // expanded outline positions while morphing between circles and contiguous
+  ringMove: null, // expanded outline positions while morphing between circles and contiguous, as a Tween
+  get ringE() {
+    return this.ringMove && this.ringMove.now;
+  },
   animating: false, // true while a transition is running
   vis: null, // per-county opacity when the view is limited to one state (fades during transitions), or null
   region: null, // the `st.region` on screen
@@ -185,6 +191,34 @@ export function lerpArr(a, b, e, out) {
   for (let i = 0; i < out.length; i++) out[i] = a[i] + (b[i] - a[i]) * e;
   return out;
 }
+// An array on its way from one state to another. `at` (0..1) says how far along it is, and `now` works out the values, but
+// only when something reads them: the paint workers do it themselves.
+export class Tween {
+  constructor(from, to = from) {
+    this.from = from;
+    this.to = to;
+    this.at = 0;
+    this.out = null;
+    this.outAt = -1;
+  }
+  get now() {
+    if (this.from === this.to) return this.to;
+    if (this.outAt !== this.at) {
+      if (!this.out) this.out = new Float32Array(this.to.length);
+      lerpArr(this.from, this.to, this.at, this.out);
+      this.outAt = this.at;
+    }
+    return this.out;
+  }
+}
+// What `scene.disp` is for the contiguous shapes: their positions, still or moving.
+export const shapes = move => ({
+  type: 'shape',
+  move,
+  get pos() {
+    return this.move.now;
+  },
+});
 // ================= comparison rings / outlines =================
 let geoE = null;
 function compareShares() {

@@ -1,7 +1,21 @@
 // Canvas rendering: fills, borders, rings, path caches and the pan/zoom bitmap.
-import { countyRing, D, NC, NS, ringStart, shared, stAllArcs, stArcs, stCent, stMembers, stRep } from './data.js';
-import { colorOf, dark, LUT, LUTN, NONERGB } from './color.js';
+import {
+  countyRing,
+  D,
+  NC,
+  NS,
+  ringPt,
+  ringStart,
+  shared,
+  stAllArcs,
+  stArcs,
+  stCent,
+  stMembers,
+  stRep,
+} from './data.js';
+import { colorOf, dark, LUT, LUTN, NONERGB, packed, packedColor } from './color.js';
 import { app, scene, st, unitOf } from './state.js';
+import { cancelMotion, drawMotion, keep, motionReady } from './motion.js';
 
 // ================= drawing =================
 export const cv = document.getElementById('map'); // the visible map canvas
@@ -19,7 +33,7 @@ export function resizeMap() {
   cv.height = bcv.height = Math.round(app.H * app.DPR);
   app.baseK = fitBox(D.bbox).k;
   app.fit = fitBox(app.box || D.bbox);
-  draw();
+  drawStill(); // right away, since resizing cleared the canvas
 }
 // The transform that fits map-space box b ([x0, y0, x1, y1]) into the stage.
 export function fitBox(b) {
@@ -229,41 +243,78 @@ function countiesPath(E2, skip, tol) {
 const expandedPath = (E2, skip) => countiesPath(E2, skip, 0);
 const OTOL = 0.3; // map units (~0.4 px at full view): outlines are guides, so tiny wiggles are dropped
 const decimatedPath = (E2, skip) => countiesPath(E2, skip, OTOL);
+// Every state's real shape in outline o, sized for its share and centred on its spot in the cartogram, as lines:
+// { pts: [x, y, ...], start: first point of each line, and one past the last }.
+function stateOutlines(o) {
+  if (o.lines && o.linesHl === app.hl) return o.lines;
+  const pts = [],
+    start = [],
+    cent = scene.dispL.cent,
+    g = shared.geo;
+  let Atot = 0;
+  for (let i = 0; i < NC; i++) Atot += cent.county[3 * i + 2];
+  for (let s = 0; s < NS; s++) {
+    if (app.hl && app.hl[s] < 0.5) continue;
+    let ga = 0;
+    for (const i of stMembers[s]) ga += D.area[i];
+    const f = Math.sqrt((o.share[s] * Atot) / ga);
+    if (!(f > 0)) continue;
+    const cx = cent.state[3 * s],
+      cy = cent.state[3 * s + 1],
+      gx = stCent[s][0],
+      gy = stCent[s][1];
+    for (const a of stArcs[s]) {
+      const p = D.arcOff[a],
+        e = D.arcOff[a + 1];
+      let lx = cx + (g[2 * p] - gx) * f,
+        ly = cy + (g[2 * p + 1] - gy) * f;
+      start.push(pts.length / 2);
+      pts.push(lx, ly);
+      for (let q = p + 1; q < e; q++) {
+        const x = cx + (g[2 * q] - gx) * f,
+          y = cy + (g[2 * q + 1] - gy) * f;
+        if (q < e - 1 && Math.abs(x - lx) + Math.abs(y - ly) < OTOL) continue;
+        pts.push(x, y);
+        lx = x;
+        ly = y;
+      }
+    }
+  }
+  start.push(pts.length / 2);
+  o.linesHl = app.hl;
+  return (o.lines = { pts, start });
+}
+// Every county outline in o without the wiggles decimatedPath drops, in the same form.
+function countyOutlines(o) {
+  if (o.lines) return o.lines;
+  const pts = [],
+    start = [];
+  for (let r = 0; r + 1 < ringStart.length; r++) {
+    start.push(pts.length / 2);
+    let lx = Infinity,
+      ly = Infinity;
+    for (let k = ringStart[r]; k < ringStart[r + 1]; k++) {
+      const x = o.E[2 * k],
+        y = o.E[2 * k + 1];
+      if (Math.abs(x - lx) + Math.abs(y - ly) < OTOL) continue;
+      pts.push(x, y);
+      lx = x;
+      ly = y;
+    }
+  }
+  start.push(pts.length / 2);
+  return (o.lines = { pts, start });
+}
 function outlinePath(o) {
   // cached per outline object (static shapes)
   if (o.path && o.pathHl === app.hl && o.pathVis === scene.vis) return o.path;
   let P;
   if (o.gran === 'state') {
     P = new Path2D();
-    const cent = scene.dispL.cent,
-      g = shared.geo;
-    let Atot = 0;
-    for (let i = 0; i < NC; i++) Atot += cent.county[3 * i + 2];
-    for (let s = 0; s < NS; s++) {
-      if (app.hl && app.hl[s] < 0.5) continue;
-      let ga = 0;
-      for (const i of stMembers[s]) ga += D.area[i];
-      const f = Math.sqrt((o.share[s] * Atot) / ga);
-      if (!(f > 0)) continue;
-      const cx = cent.state[3 * s],
-        cy = cent.state[3 * s + 1],
-        gx = stCent[s][0],
-        gy = stCent[s][1];
-      for (const a of stArcs[s]) {
-        const p = D.arcOff[a],
-          e = D.arcOff[a + 1];
-        let lx = cx + (g[2 * p] - gx) * f,
-          ly = cy + (g[2 * p + 1] - gy) * f;
-        P.moveTo(lx, ly);
-        for (let q = p + 1; q < e; q++) {
-          const x = cx + (g[2 * q] - gx) * f,
-            y = cy + (g[2 * q + 1] - gy) * f;
-          if (q < e - 1 && Math.abs(x - lx) + Math.abs(y - ly) < OTOL) continue;
-          P.lineTo(x, y);
-          lx = x;
-          ly = y;
-        }
-      }
+    const { pts, start } = stateOutlines(o);
+    for (let i = 0; i + 1 < start.length; i++) {
+      P.moveTo(pts[2 * start[i]], pts[2 * start[i] + 1]);
+      for (let q = start[i] + 1; q < start[i + 1]; q++) P.lineTo(pts[2 * q], pts[2 * q + 1]);
     }
   } else P = decimatedPath(o.E, i => hf(i) < 0.5);
   o.path = P;
@@ -334,7 +385,7 @@ export function markInteracting() {
   clearTimeout(interactTimer);
   interactTimer = setTimeout(() => {
     app.interacting = false;
-    if (scene.disp && (scene.disp.type === 'shape' || scene.disp.overlap > 0.001)) requestDraw();
+    if (scene.disp && (inMotion || scene.disp.type === 'shape' || scene.disp.overlap > 0.001)) requestDraw();
   }, 160);
 }
 // ---- contiguous: whole-map bitmap used while panning/zooming (always complete and exactly aligned) ----
@@ -392,7 +443,7 @@ export function renderBase() {
   }
   ctx.setTransform(app.DPR * k, 0, 0, app.DPR * k, app.DPR * ox, app.DPR * oy);
   paintScene(k, 'all');
-  if (scene.disp.type === 'shape' && !scene.animating && !app.interacting) scheduleExtent();
+  if (scene.disp.type === 'shape' && !scene.animating && !app.interacting && !motionReady()) scheduleExtent();
 }
 // States whose counties are showing, each with its opacity, or null when the whole country shows.
 function visibleStates() {
@@ -538,6 +589,18 @@ export function requestDraw() {
 export function draw() {
   document.getElementById('zout').disabled = app.view.k <= 1;
   if (!scene.disp) return;
+  if ((scene.animating || app.interacting) && motionReady()) {
+    const t = T();
+    drawMotion(describeFrame(t), parts => showFrame(parts, t), draw);
+    return;
+  }
+  drawStill();
+}
+// Draws the current state with the canvas, before returning.
+function drawStill() {
+  if (!scene.disp) return;
+  cancelMotion();
+  inMotion = null;
   renderBase();
   drawOverlay();
 }
@@ -545,11 +608,10 @@ export function drawOverlay() {
   mctx.setTransform(1, 0, 0, 1, 0, 0);
   mctx.clearRect(0, 0, cv.width, cv.height);
   mctx.drawImage(bcv, 0, 0);
-  drawSel();
+  drawSel(inMotion || T());
 }
-function drawSel() {
+function drawSel({ k, ox, oy }) {
   if (app.sel < 0 || !scene.disp) return;
-  const { k, ox, oy } = T();
   const saved = ctx;
   ctx = mctx;
   ctx.setTransform(app.DPR * k, 0, 0, app.DPR * k, app.DPR * ox, app.DPR * oy);
@@ -568,4 +630,181 @@ function drawSel() {
   ctx.shadowBlur = 0;
   ctx.shadowColor = 'transparent';
   ctx = saved;
+}
+
+// ================= frames in motion =================
+// While the map moves, the paint workers draw it from a description of the frame (see painter.js). What they draw matches
+// paintScene to within the small differences that browsers have among themselves; the still map is always drawn here.
+let inMotion = null; // transform of the worker frame on screen, or null when the canvas drew it
+function showFrame(parts, t) {
+  const c = bcv.getContext('2d');
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  for (const { image, x, y, clip } of parts) c.putImageData(image, x, y, ...clip);
+  inMotion = t;
+  drawOverlay();
+}
+const WHITE = packed([255, 255, 255]);
+const page = packed(getComputedStyle(document.getElementById('stage')).backgroundColor.match(/[\d.]+/g).map(Number)); // prettier-ignore
+const typedLists = new WeakMap();
+// A list of numbers as an array the workers can hold on to.
+function keepList(list) {
+  if (!typedLists.has(list)) typedLists.set(list, Uint32Array.from(list));
+  return keep(typedLists.get(list));
+}
+// Where each county's rings and points start, and which way around each ring goes: 1 for land, -1 for a hole.
+let county = null;
+function countyShapes() {
+  if (county) return county;
+  const first = new Uint32Array(NC + 1),
+    starts = new Uint32Array(NC + 1),
+    sign = new Float32Array(ringStart.length - 1),
+    alone = Uint32Array.from({ length: NC }, (_, i) => i),
+    each = Uint32Array.from({ length: NC + 1 }, (_, i) => i),
+    g = shared.geo,
+    at = k => [g[2 * ringPt[k]], g[2 * ringPt[k] + 1]];
+  const area = r => {
+    let a = 0;
+    for (let k = ringStart[r], j = ringStart[r + 1] - 1; k < ringStart[r + 1]; j = k++) {
+      const [x0, y0] = at(j),
+        [x1, y1] = at(k);
+      a += x0 * y1 - x1 * y0;
+    }
+    return a;
+  };
+  const inside = (r, [x, y]) => {
+    let hit = false;
+    for (let k = ringStart[r], j = ringStart[r + 1] - 1; k < ringStart[r + 1]; j = k++) {
+      const [x0, y0] = at(j),
+        [x1, y1] = at(k);
+      if (y0 > y !== y1 > y && x < ((x1 - x0) * (y - y0)) / (y1 - y0) + x0) hit = !hit;
+    }
+    return hit;
+  };
+  for (let i = 0; i < NC; i++) {
+    const rs = countyRing[i],
+      areas = rs.map(area);
+    first[i + 1] = first[i] + rs.length;
+    starts[i + 1] = ringStart[first[i + 1]];
+    rs.forEach((r, j) => {
+      const q = [
+        (at(ringStart[r])[0] + at(ringStart[r] + 1)[0]) / 2,
+        (at(ringStart[r])[1] + at(ringStart[r] + 1)[1]) / 2,
+      ];
+      const outer = rs.findIndex((o, n) => n !== j && Math.abs(areas[n]) > Math.abs(areas[j]) && inside(o, q));
+      const hole = outer >= 0 && areas[outer] > 0 !== areas[j] > 0;
+      sign[r] = (areas[j] < 0 ? -1 : 1) * (hole ? -1 : 1);
+    });
+  }
+  return (county = { first, starts, sign, alone, each, rings: Uint32Array.from(ringStart) });
+}
+// The still map paints counties of one colour together, so no gaps show between those that touch (see groupPaths).
+// These are the same groups in the same order, split where counties don't touch: { order, groups } for the painter.
+let neighbours = null,
+  blocks = null;
+function colorBlocks(color, alpha) {
+  if (blocks && blocks.ver === app.colorVer && blocks.disp === scene.disp) return blocks;
+  if (!neighbours) {
+    neighbours = [];
+    const owner = new Map();
+    for (let i = 0; i < NC; i++)
+      for (const r of D.polys[i])
+        for (const a of r) {
+          const k = a >= 0 ? a : ~a;
+          if (owner.has(k)) neighbours.push([owner.get(k), i]);
+          else owner.set(k, i);
+        }
+  }
+  const top = Array.from({ length: NC }, (_, i) => i);
+  const root = i => {
+    while (top[i] !== i) i = top[i] = top[top[i]];
+    return i;
+  };
+  for (const [a, b] of neighbours) {
+    if (color[a] !== color[b] || alpha[a] !== alpha[b]) continue;
+    const x = root(a),
+      y = root(b);
+    top[Math.max(x, y)] = Math.min(x, y);
+  }
+  const colors = new Map(); // colour and opacity -> first county of each block -> its counties
+  for (let i = 0; i < NC; i++) {
+    const key = color[i] + '|' + alpha[i];
+    if (!colors.has(key)) colors.set(key, new Map());
+    const own = colors.get(key),
+      first = root(i);
+    if (!own.has(first)) own.set(first, []);
+    own.get(first).push(i);
+  }
+  const order = new Uint32Array(NC),
+    groups = [0];
+  let n = 0;
+  for (const own of colors.values())
+    for (const list of own.values()) {
+      order.set(list, n);
+      groups.push((n += list.length));
+    }
+  return (blocks = { ver: app.colorVer, disp: scene.disp, order, groups: Uint32Array.from(groups) });
+}
+let mixLut = null; // LUT as numbers
+// Describes what paintScene(k, 'all') would draw now, for the paint workers.
+function describeFrame({ k, ox, oy }) {
+  const ops = [],
+    px = app.DPR,
+    disp = scene.disp,
+    vs = visibleStates(),
+    z = k / app.baseK,
+    still = !scene.animating;
+  const color = new Uint32Array(NC),
+    alpha = new Float32Array(NC);
+  for (let i = 0; i < NC; i++) {
+    color[i] = packedColor(dispT(i), scene.colN[i]);
+    alpha[i] = hf(i);
+  }
+  const lines = (move, all, perState, width, color, alpha) => {
+    for (const [list, a] of vs ? vs.map(([s, a]) => [perState[s], a]) : [[all, 1]])
+      ops.push({ op: 'lines', a: keep(move.from), b: keep(move.to), at: move.at, starts: keepList(D.arcOff), list: keepList(list), closed: false, width: width * px, skip: 0.25, color, alpha: alpha * a }); // prettier-ignore
+  };
+  const bA = st.borders ? 1 - scene.lineAlpha : 0;
+  if (bA > 0.01)
+    lines({ from: shared.geo, to: shared.geo, at: 0 }, D.stateArcs, stArcs, 1.3 * Math.min(1.6, Math.sqrt(z)), dark ? WHITE : packed([0, 0, 0]), (dark ? 0.55 : 0.5) * bA); // prettier-ignore
+  if (disp.type === 'circ' && disp.overlap > 0.001) {
+    if (!mixLut) mixLut = Uint32Array.from({ length: LUTN + 1 }, (_, i) => packed(LUT.subarray(3 * i, 3 * i + 3), 0));
+    const value = new Float64Array(NC);
+    for (let i = 0; i < NC; i++) value[i] = dispT(i);
+    ops.push({ op: 'blend', c: disp.c, votes: scene.colV, value, none: scene.colN, alpha: Float64Array.from({ length: NC }, (_, i) => hf(i)), lut: keep(mixLut), blank: packed(NONERGB, 0) }); // prettier-ignore
+  } else if (disp.type === 'circ') ops.push({ op: 'circles', c: disp.c, color, alpha });
+  else {
+    const { first, starts, sign, alone, each, rings } = countyShapes(),
+      own = still ? colorBlocks(color, alpha) : null,
+      stroke = still ? 1 : scene.lineAlpha,
+      { from, to, at } = disp.move;
+    ops.push({ op: 'shapes', a: keep(from), b: keep(to), at, starts: keep(starts), rings: keep(rings), first: keep(first), sign: keep(sign), order: keep(own ? own.order : alone), groups: keep(own ? own.groups : each), color, alpha, stroke: stroke > 0.01 ? 0.35 * stroke * px : 0 }); // prettier-ignore
+  }
+  if (scene.lines && scene.lineAlpha > 0.01) {
+    if (z > 2.5 && st.gran === 'county')
+      lines(scene.lines, D.allArcs, stAllArcs, 0.5, dark ? packed([0, 0, 0]) : WHITE, (dark ? 0.35 : 0.45) * scene.lineAlpha); // prettier-ignore
+    lines(scene.lines, D.stateArcs, stArcs, 1.3 * Math.min(2, Math.sqrt(z)), dark ? packed([20, 20, 22]) : WHITE, 0.95 * scene.lineAlpha); // prettier-ignore
+  }
+  if (scene.ringAlpha > 0.01) {
+    const white = 0.95 * scene.ringAlpha;
+    // the rings of every county that isn't dimmed or hidden
+    const shown = () => {
+      if (!app.hl && !scene.vis) return keep(countyShapes().every ??= Uint32Array.from(ringStart.subarray(1), (_, r) => r)); // prettier-ignore
+      return Uint32Array.from(countyRing.flatMap((rs, i) => (hf(i) < 0.5 ? [] : rs)));
+    };
+    const outlines = (move, starts, list, width) =>
+      ops.push({ op: 'lines', a: keep(move.from), b: keep(move.to), at: move.at, starts, list, closed: st.gran === 'county', width: width * px, skip: 0.25, color: WHITE, alpha: white }); // prettier-ignore
+    const o = scene.outl;
+    if (scene.ringMove) outlines(scene.ringMove, keep(countyShapes().rings), shown(), 0.9);
+    else if (o && disp.type === 'shape' && scene.dispL && scene.dispL.type === 'shape') {
+      if (o.gran === 'county' && scene.animating) outlines({ from: o.E, to: o.E, at: 0 }, keep(countyShapes().rings), shown(), 0.8); // prettier-ignore
+      else {
+        const l = o.gran === 'county' ? countyOutlines(o) : stateOutlines(o);
+        l.at ??= Float32Array.from(l.pts);
+        l.all ??= Uint32Array.from(l.start.slice(1), (_, i) => i);
+        outlines({ from: l.at, to: l.at, at: 0 }, keepList(l.start), o.gran === 'county' ? shown() : keep(l.all), o.gran === 'county' ? 0.8 : 1.3); // prettier-ignore
+      }
+    } else if (scene.ringC && disp.type === 'circ')
+      ops.push({ op: 'rings', c: disp.c, r: scene.ringC, shown: alpha, width: 0.9 * px, least: still ? 0 : 0.6 * px, color: WHITE, alpha: white }); // prettier-ignore
+  }
+  return { w: cv.width, h: cv.height, k: k * px, x: ox * px, y: oy * px, bg: page, ops };
 }

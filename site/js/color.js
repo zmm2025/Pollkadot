@@ -54,9 +54,22 @@ export const lutCss = t => {
   const i = 3 * Math.round(Math.min(1, Math.max(0, t)) * LUTN);
   return `rgb(${LUT[i]},${LUT[i + 1]},${LUT[i + 2]})`;
 };
-export function colorOf(t, none) {
+function mix(t, none) {
   const L = [DEM[0] + (REP[0] - DEM[0]) * t, DEM[1] + (REP[1] - DEM[1]) * t, DEM[2] + (REP[2] - DEM[2]) * t];
   if (none > 0) for (let k = 0; k < 3; k++) L[k] += (NONE[k] - L[k]) * none;
-  const c = labToRgb(L[0], L[1], L[2]);
+  return labToRgb(L[0], L[1], L[2]);
+}
+export function colorOf(t, none) {
+  const c = mix(t, none);
   return 'rgb(' + c[0] + ',' + c[1] + ',' + c[2] + ')';
+}
+// Colours as 0xAABBGGRR numbers, for pixels.
+export const packed = (c, a = 255) => ((a << 24) | (c[2] << 16) | (c[1] << 8) | c[0]) >>> 0;
+const FINE = 8192;
+let ramp = null;
+// colorOf as a number, quick enough to call for every county in every frame. Never more than one step of 255 off.
+export function packedColor(t, none) {
+  if (none > 0) return packed(mix(t, none));
+  if (!ramp) ramp = Uint32Array.from({ length: FINE + 1 }, (_, i) => packed(mix(i / FINE, 0)));
+  return ramp[Math.round(t * FINE)];
 }

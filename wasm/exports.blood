@@ -1,0 +1,58 @@
+namespace map
+
+@export("bounds")
+pub fn c_bounds(pts: [f32], start: [u32], mut out: [f32]) { bounds(pts, start, mut out) }
+
+@export("fill_shapes")
+pub fn c_fill_shapes(
+    e: f32, k: f32, x: f32, y: f32, a: [f32], b: [f32], ba: [f32], bb: [f32], rings: [u32], first: [u32], sign: [f32],
+    order: [u32], groups: [u32], color: [u32], alpha: [f32], sw: f32, mut pts: [f32], mut f: [f32], mut s: [f32], mut touched: [u64], mut dst: [u32], w: u32, h: u32,
+) {
+    fill_shapes(
+        View { e: e, k: k, x: x, y: y }, a, b, ba, bb, rings, first, sign, order, groups, color, alpha, sw, mut pts, mut f,
+        mut s, mut touched, mut dst, w, h,
+    )
+}
+
+@export("trace_lines")
+pub fn c_trace_lines(
+    e: f32, k: f32, x: f32, y: f32, a: [f32], b: [f32], ba: [f32], bb: [f32], start: [u32], list: [u32], closed: u32, r: f32,
+    skip: f32, mut s: [f32], mut touched: [u64], w: u32, h: u32, sh: u32,
+) {
+    trace_lines(View { e: e, k: k, x: x, y: y }, a, b, ba, bb, start, list, closed != 0, r, skip, mut s, mut touched, w, h, sh)
+}
+
+@export("ink")
+pub fn c_ink(mut s: [f32], mut touched: [u64], mut d: [u32], w: u32, sh: u32, color: u32, alpha: f32) {
+    ink(mut s, mut touched, mut d, w, sh, color, alpha)
+}
+
+@export("fill_circles")
+pub fn c_fill_circles(
+    e: f32, k: f32, x: f32, y: f32, a: [f32], b: [f32], color: [u32], alpha: [f32], mut f: [f32], mut s: [f32],
+    mut touched: [u64], mut dst: [u32], w: u32, h: u32,
+) {
+    fill_circles(View { e: e, k: k, x: x, y: y }, a, b, color, alpha, mut f, mut s, mut touched, mut dst, w, h)
+}
+
+@export("trace_circles")
+pub fn c_trace_circles(
+    e: f32, k: f32, x: f32, y: f32, a: [f32], b: [f32], ra: [f32], rb: [f32], alpha: [f32], half: f32, least: f32,
+    mut s: [f32], mut touched: [u64], w: u32, h: u32, sh: u32,
+) {
+    trace_circles(View { e: e, k: k, x: x, y: y }, a, b, ra, rb, alpha, half, least, mut s, mut touched, w, h, sh)
+}
+
+@export("blend_add")
+pub fn c_blend_add(
+    c: [f32], votes: [f32], value: [f64], none: [f32], alpha: [f64], s: f64, k: f64, ox: f64, oy: f64, scale: f64,
+    mut acc_r: [f32], mut acc_v: [f32], mut acc_n: [f32], w: u32, h: u32,
+) { blend_add(c, votes, value, none, alpha, s, k, ox, oy, scale, mut acc_r, mut acc_v, mut acc_n, w, h) }
+
+@export("blend_pixels")
+pub fn c_blend_pixels(mut acc_r: [f32], mut acc_v: [f32], mut acc_n: [f32], lut: [u32], none: u32, mut out: [u32]) {
+    blend_pixels(mut acc_r, mut acc_v, mut acc_n, lut, none, mut out)
+}
+
+@export("blend_over")
+pub fn c_blend_over(src: [u32], mut dst: [u32]) { blend_over(src, mut dst) }

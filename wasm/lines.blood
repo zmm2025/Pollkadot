@@ -1,0 +1,102 @@
+namespace map
+
+/// Marks pixels `x0..x1` of a row as drawn on.
+@inline(always) @overflow(wrap)
+pub fn mark(mut touched: [u64], sh: u32, y: i32, x0: i32, x1: i32) {
+    let a: u64 = (x0 >> sh.to_i32()).to_u64()
+    let b: u64 = ((x1 - 1) >> sh.to_i32()).to_u64()
+    let all: u64 = 0xffffffffffffffff
+    touched[y.to_u64()] |= (all << a) & (all >> (63 - b))
+}
+
+/// Draws the line from (x0, y0) to (x1, y1) with round ends, `2 * r` wide, into the line buffer. Where lines overlap,
+/// the buffer keeps the higher coverage, so a line that crosses or folds over itself is as dark as a single one.
+@inline(always) @overflow(wrap)
+priv fn segment(
+    mut s: [f32], mut touched: [u64], w: i32, h: i32, sh: u32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32,
+) {
+    let reach: f32 = r + 0.5
+    let ax: f32 = std.f32.min(x0, x1) - reach
+    let bx: f32 = std.f32.max(x0, x1) + reach
+    let ay: f32 = std.f32.min(y0, y1) - reach
+    let by: f32 = std.f32.max(y0, y1) + reach
+    if bx <= 0.0 || by <= 0.0 || ax >= (w - 4).to_f32() || ay >= h.to_f32() { return }
+    // the pixels whose centres are in reach
+    let xa: i32 = std.f32.max(0.0, ax + 0.5).to_i32()
+    let xb: i32 = std.f32.min((w - 4).to_f32(), bx + 0.5).to_i32()
+    let ya: i32 = std.f32.max(0.0, ay + 0.5).to_i32()
+    let yb: i32 = std.f32.min(h.to_f32(), by + 0.5).to_i32()
+    let dx: f32 = x1 - x0
+    let dy: f32 = y1 - y0
+    let len2: f32 = dx * dx + dy * dy
+    let inv: f32 = if len2 > 0.0 { 1.0 / len2 } else { 0.0 }
+    let zero: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    let one: simd<f32, 4> = std.simd.f32x4.splat(1.0)
+    let vx: simd<f32, 4> = std.simd.f32x4.splat(dx)
+    let vy: simd<f32, 4> = std.simd.f32x4.splat(dy)
+    let rim: simd<f32, 4> = std.simd.f32x4.splat(reach)
+    let most: simd<f32, 4> = std.simd.f32x4.splat(std.f32.min(1.0, 2.0 * r))
+    // For long lines, only the stretch of each row near the line: its middle moves `slope` per row.
+    let narrow: bool = xb - xa > 12 && dy != 0.0
+    let slope: f32 = if narrow { dx / dy } else { 0.0 }
+    let spread: f32 = if narrow { reach * len2.sqrt() / dy.abs() + 1.0 } else { 0.0 }
+    for y in ya..yb {
+        let py: f32 = y.to_f32() + 0.5 - y0
+        let a: i32 = xa
+        let b: i32 = xb
+        if narrow {
+            let m: f32 = x0 + slope * py
+            let lo: f32 = m - spread
+            let hi: f32 = m + spread
+            if lo > a.to_f32() { a = std.f32.min(lo, xb.to_f32()).to_i32() }
+            if hi < b.to_f32() { b = std.f32.max(hi, xa.to_f32()).to_i32() }
+        }
+        if a >= b { continue }
+        mark(mut touched, sh, y, a, b)
+        let qy: simd<f32, 4> = std.simd.f32x4.splat(py)
+        let px: f32 = a.to_f32() + 0.5 - x0
+        let qx: simd<f32, 4> = std.simd.f32x4.from_array([px, px + 1.0, px + 2.0, px + 3.0])
+        let i: u64 = (y * w + a).to_u64()
+        while a < b {
+            let t: simd<f32, 4> = (qx * vx + qy * vy) * std.simd.f32x4.splat(inv)
+            let u: simd<f32, 4> = std.simd.f32x4.min(std.simd.f32x4.max(t, zero), one)
+            let ex: simd<f32, 4> = qx - u * vx
+            let ey: simd<f32, 4> = qy - u * vy
+            let c: simd<f32, 4> = std.simd.f32x4.min(rim - root(ex * ex + ey * ey), most)
+            std.simd.f32x4.store_slice(std.simd.f32x4.max(std.simd.f32x4.load_slice(s, i), c), mut s, i)
+            qx = qx + std.simd.f32x4.splat(4.0)
+            i += 4
+            a += 4
+        }
+    }
+}
+
+/// Draws lines into the line buffer. `list` picks them, `start` splits the points into lines, which move from `a` to `b`.
+/// `box_a` and `box_b` hold their bounds. Points closer than `skip` pixels to the last one drawn are left out.
+@overflow(wrap)
+pub fn trace_lines(
+    v: View, a: [f32], b: [f32], box_a: [f32], box_b: [f32], start: [u32], list: [u32], closed: bool, r: f32, skip: f32,
+    mut s: [f32], mut touched: [u64], w: u32, h: u32, sh: u32,
+) {
+    let reach: f32 = r + 0.5
+    for j in 0..list.len() {
+        let c: u64 = list[j].to_u64()
+        let q: [f32; 4] = v.bounds(box_a, box_b, c)
+        if q[2] + reach <= 0.0 || q[3] + reach <= 0.0 || q[0] - reach >= w.to_f32() || q[1] - reach >= h.to_f32() { continue }
+        let from: u64 = start[c].to_u64()
+        let to: u64 = start[c + 1].to_u64()
+        let fx: f32 = (a[2 * from] + (b[2 * from] - a[2 * from]) * v.e) * v.k + v.x
+        let fy: f32 = (a[2 * from + 1] + (b[2 * from + 1] - a[2 * from + 1]) * v.e) * v.k + v.y
+        let px: f32 = fx
+        let py: f32 = fy
+        for k in from + 1..to {
+            let x: f32 = (a[2 * k] + (b[2 * k] - a[2 * k]) * v.e) * v.k + v.x
+            let y: f32 = (a[2 * k + 1] + (b[2 * k + 1] - a[2 * k + 1]) * v.e) * v.k + v.y
+            if (x - px).abs() + (y - py).abs() < skip && (closed || k + 1 < to) { continue }
+            segment(mut s, mut touched, w.to_i32(), h.to_i32(), sh, px, py, x, y, r)
+            px = x
+            py = y
+        }
+        if closed { segment(mut s, mut touched, w.to_i32(), h.to_i32(), sh, px, py, fx, fy, r) }
+    }
+}

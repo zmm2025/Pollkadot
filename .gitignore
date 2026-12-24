@@ -4,3 +4,4 @@ __pycache__/
 node_modules/
 .DS_Store
 .dataverse-guestbook.json
+wasm/.blood/

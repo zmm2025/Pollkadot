@@ -24,6 +24,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check for import loops
         run: node scripts/check-import-cycles.mjs
+      - name: Check that the drawing kernel matches its source
+        run: node scripts/build-wasm.mjs --check
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
