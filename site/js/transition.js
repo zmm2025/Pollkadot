@@ -92,7 +92,7 @@ export async function transitionTo() {
     scene.outl = cmp && cmp.kind === 'outline' ? cmp : null;
     scene.ringAlpha = cmp ? 1 : 0;
     scene.ringMove = null;
-    scene.animating = false;
+    scene.moving = false;
     scene.vis = V;
     scene.region = st.region;
     if (moveCam) {
@@ -167,7 +167,7 @@ export async function transitionTo() {
   let rr = null;
   const t0 = performance.now(),
     dur = sameLayout ? (moveCam ? 800 : 450) : 950;
-  scene.animating = true;
+  scene.moving = true;
   scene.lines = lineFrom || lineTo ? new Tween(lineFrom || lineTo, lineTo || lineFrom) : null;
   if (fades) scene.vis = fVis.slice();
   if (rmode === 'morph') {

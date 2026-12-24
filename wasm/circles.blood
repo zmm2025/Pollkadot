@@ -39,7 +39,7 @@ pub fn fill_circles(
                 t |= end(mut f, x + half - bx.to_f32(), right - bx.to_f32(), 0.0 - thick, sh)
             }
             let l: u64 = (row * w.to_i32() + bx).to_u64()
-            resolve(mut f[0..bw.to_u64()], mut s[0..bw.to_u64()], mut dst[l..l + bw.to_u64()], t, sh, paint, 0.0)
+            resolve(mut f[0..bw.to_u64()], mut s[0..bw.to_u64()], mut dst[l..l + bw.to_u64()], t, sh, paint, 0.0, 1.0)
         }
     }
 }
@@ -113,22 +113,24 @@ pub fn trace_circles(
 
 /// Overlapping circles that mix where they cross: a pixel's colour is `lut` at the vote-weighted average of the values
 /// of every circle covering it, each circle spreading its votes evenly over its area. Adds up the weights.
+/// The buffers hold rows `top..top + h` of the picture.
 /// All steps are in the order and precision of the JavaScript version in render.js, so both give the same bytes.
 @overflow(wrap)
 pub fn blend_add(
     c: [f32], votes: [f32], value: [f64], none: [f32], alpha: [f64], s: f64, k: f64, ox: f64, oy: f64, scale: f64,
-    mut acc_r: [f32], mut acc_v: [f32], mut acc_n: [f32], w: u32, h: u32,
+    mut acc_r: [f32], mut acc_v: [f32], mut acc_n: [f32], w: u32, h: u32, top: u32,
 ) {
     let n: u64 = votes.len()
     let wf: f64 = w.to_f64()
-    let hf: f64 = h.to_f64()
+    let first: f64 = top.to_f64()
+    let end: f64 = (top + h).to_f64()
     for i in 0..n {
         let r: f64 = c[2 * n + i].to_f64() * s
         if r < 0.05 { continue }
         let cx: f64 = (c[i].to_f64() * k + ox) * scale
         let cy: f64 = (c[n + i].to_f64() * k + oy) * scale
-        let y0: f64 = std.f64.max(0.0, (cy - r - 1.0).floor())
-        let y1: f64 = std.f64.min(hf - 1.0, (cy + r + 1.0).ceil())
+        let y0: f64 = std.f64.max(first, (cy - r - 1.0).floor())
+        let y1: f64 = std.f64.min(end - 1.0, (cy + r + 1.0).ceil())
         if y0 > y1 || cx + r < 0.0 || cx - r > wf { continue }
         let hh: f64 = alpha[i]
         if hh <= 0.001 { continue }
@@ -148,7 +150,7 @@ pub fn blend_add(
             if xa > xb { continue }
             let x: i32 = xa.to_i32()
             let last: i32 = xb.to_i32()
-            let row: i32 = y * w.to_i32()
+            let row: i32 = (y - top.to_i32()) * w.to_i32()
             // pixels in from..to are covered completely
             let inner: f64 = (r - 0.501) * (r - 0.501) - dy * dy
             let from: i32 = last + 1

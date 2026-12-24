@@ -21,16 +21,17 @@ import { cancelMotion, drawMotion, keep, motionReady } from './motion.js';
 export const cv = document.getElementById('map'); // the visible map canvas
 // Scenes are painted into an offscreen buffer (bcv), then copied to the visible canvas with the selection on top.
 const mctx = cv.getContext('2d');
-export const bcv = document.createElement('canvas');
-let ctx = bcv.getContext('2d'); // current drawing target; temporarily swapped by buildExtent and drawSel
+export let bcv = document.createElement('canvas');
+let spare = document.createElement('canvas'); // the next still picture is painted here, then swapped with bcv (see settle)
+let ctx = bcv.getContext('2d'); // current drawing target; temporarily swapped by settle, buildExtent and drawSel
 // Sizes the map canvases to their element and refits the map, then redraws it.
 export function resizeMap() {
   const r = cv.getBoundingClientRect();
   app.DPR = Math.min(2, window.devicePixelRatio || 1);
   app.W = r.width;
   app.H = r.height;
-  cv.width = bcv.width = Math.round(app.W * app.DPR);
-  cv.height = bcv.height = Math.round(app.H * app.DPR);
+  cv.width = bcv.width = spare.width = Math.round(app.W * app.DPR);
+  cv.height = bcv.height = spare.height = Math.round(app.H * app.DPR);
   app.baseK = fitBox(D.bbox).k;
   app.fit = fitBox(app.box || D.bbox);
   drawStill(); // right away, since resizing cleared the canvas
@@ -83,12 +84,10 @@ let img = null,
   accR = null,
   accV = null,
   accN = null;
-function drawCirclesBlended(c) {
+function mixCircles(c, RS) {
   // Pixel colour = OKLab(Σ R-weight / Σ vote-weight) over all circles covering the pixel; each circle's weight is its
   // two-party votes per unit of circle area (its colour value is its share, or 0/1 in Winner mode).
-  // full resolution during shape transitions (a low-res pass reads as blur that snaps sharp at the end); reduced only while panning/zooming
   const { k, ox, oy } = T();
-  const RS = app.interacting && !scene.animating ? Math.min(1, app.DPR) : app.DPR;
   const w = Math.round(app.W * RS),
     h = Math.round(app.H * RS),
     s = k * RS;
@@ -153,19 +152,29 @@ function drawCirclesBlended(c) {
     }
     data[p + 3] = Math.round(255 * cov);
   }
+  return [{ image: img, x: 0, y: 0, clip: [0, 0, w, h] }];
+}
+// Has the workers do what mixCircles does. They give the same bytes.
+const mixInWorkers = c =>
+  new Promise((done, failed) =>
+    drawMotion({ w: cv.width, h: cv.height, ...T(), scale: app.DPR, raw: mixOp(c) }, done, failed),
+  );
+// full resolution during shape transitions (a low-res pass reads as blur that snaps sharp at the end); reduced only while panning/zooming
+const mixScale = () => (app.interacting && !scene.moving ? Math.min(1, app.DPR) : app.DPR);
+let mixed = null; // scratch canvas for the mixed circles
+function drawCirclesBlended(parts) {
+  const w = Math.round(app.W * mixScale()),
+    h = Math.round(app.H * mixScale());
   // composite over whatever is already drawn (e.g. state borders) via a scratch canvas
-  if (!drawCirclesBlended.sc) {
-    drawCirclesBlended.sc = document.createElement('canvas');
+  if (!mixed) mixed = document.createElement('canvas');
+  if (mixed.width !== w || mixed.height !== h) {
+    mixed.width = w;
+    mixed.height = h;
   }
-  const sc = drawCirclesBlended.sc;
-  if (sc.width !== w || sc.height !== h) {
-    sc.width = w;
-    sc.height = h;
-  }
-  sc.getContext('2d').putImageData(img, 0, 0);
+  for (const { image, x, y, clip } of parts) mixed.getContext('2d').putImageData(image, x, y, ...clip);
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.imageSmoothingEnabled = true;
-  ctx.drawImage(sc, 0, 0, w, h, 0, 0, bcv.width, bcv.height);
+  ctx.drawImage(mixed, 0, 0, w, h, 0, 0, bcv.width, bcv.height);
 }
 function drawCirclesFlat(c) {
   const { k } = T();
@@ -212,10 +221,21 @@ function noShadow() {
   ctx.shadowColor = 'transparent';
   ctx.shadowBlur = 0;
 }
+// Working out what to draw takes long, so that part is written as generators that yield between short steps. `run` does it
+// all at once, and `settle` spreads it out so the page stays responsive. Only when spread out may they yield a promise, to
+// get back what it gives. The drawing itself has to happen in one go: browsers finish what a canvas holds after every task,
+// and edges drawn before and after that don't blend the same way.
+function run(steps) {
+  for (;;) {
+    const { done, value } = steps.next();
+    if (done) return value;
+  }
+}
 // One path with the rings of every county that isn't skipped. Points closer than `tol` to the last one kept are dropped.
-function countiesPath(E2, skip, tol) {
+function* countiesPath(E2, skip, tol) {
   const P = new Path2D();
   for (let i = 0; i < NC; i++) {
+    if (i % 64 === 63) yield;
     if (skip(i)) continue;
     // Chrome measures the whole path on every closePath, so closing thousands of rings in one path freezes the page.
     // Each county is closed in a path of its own instead; the result is the same.
@@ -305,7 +325,7 @@ function countyOutlines(o) {
   start.push(pts.length / 2);
   return (o.lines = { pts, start });
 }
-function outlinePath(o) {
+function* outlinePath(o) {
   // cached per outline object (static shapes)
   if (o.path && o.pathHl === app.hl && o.pathVis === scene.vis) return o.path;
   let P;
@@ -316,7 +336,7 @@ function outlinePath(o) {
       P.moveTo(pts[2 * start[i]], pts[2 * start[i] + 1]);
       for (let q = start[i] + 1; q < start[i + 1]; q++) P.lineTo(pts[2 * q], pts[2 * q + 1]);
     }
-  } else P = decimatedPath(o.E, i => hf(i) < 0.5);
+  } else P = yield* decimatedPath(o.E, i => hf(i) < 0.5);
   o.path = P;
   o.pathHl = app.hl;
   o.pathVis = scene.vis;
@@ -324,18 +344,36 @@ function outlinePath(o) {
 }
 // ---- static path caches (map coordinates; reused across pan/zoom frames) ----
 const SC = {};
-function groupPaths(kind) {
+const kept = []; // { pos, paths } of the last few layouts shown, newest last
+// Every county's outline as a path of its own.
+function* countyPaths(pos) {
+  let c = kept.find(k => k.pos === pos);
+  if (!c) {
+    kept.push((c = { pos, paths: [] }));
+    if (kept.length > 3) kept.shift();
+  }
+  while (c.paths.length < NC) {
+    const P = new Path2D();
+    for (const r of countyRing[c.paths.length]) {
+      const s = ringStart[r],
+        e = ringStart[r + 1];
+      P.moveTo(pos[2 * s], pos[2 * s + 1]);
+      for (let q = s + 1; q < e; q++) P.lineTo(pos[2 * q], pos[2 * q + 1]);
+      P.closePath();
+    }
+    if (c.paths.push(P) % 32 === 0) yield;
+  }
+  return c.paths;
+}
+function* groupPaths(kind) {
   // one Path2D per (colour, alpha) for the current shapes: ~hundreds of fills instead of 3,142
   const key = kind + '|' + app.colorVer;
   if (SC.groups && SC.groups.key === key && SC.groups.disp === scene.disp) return SC.groups.list;
-  const m = new Map();
+  const m = new Map(),
+    paths = kind === 'circ' ? null : yield* countyPaths(scene.disp.pos);
   for (let i = 0; i < NC; i++) {
-    let P0;
-    if (kind === 'circ') {
-      const r = scene.disp.c[2 * NC + i];
-      if (!(r > 0)) continue;
-      P0 = null;
-    }
+    if (i % 128 === 127) yield;
+    if (kind === 'circ' && !(scene.disp.c[2 * NC + i] > 0)) continue;
     const a = hf(i);
     if (a <= 0.001) continue;
     const col = colorOf(dispT(i), scene.colN[i]),
@@ -350,7 +388,7 @@ function groupPaths(kind) {
         r = c[2 * NC + i];
       g.P.moveTo(c[i] + r, c[NC + i]);
       g.P.arc(c[i], c[NC + i], r, 0, 2 * Math.PI);
-    } else g.P.addPath(scene.disp.paths[i]);
+    } else g.P.addPath(paths[i]);
   }
   const list = [...m.values()];
   SC.groups = { key, disp: scene.disp, list };
@@ -385,7 +423,9 @@ export function markInteracting() {
   clearTimeout(interactTimer);
   interactTimer = setTimeout(() => {
     app.interacting = false;
-    if (scene.disp && (inMotion || scene.disp.type === 'shape' || scene.disp.overlap > 0.001)) requestDraw();
+    if (!scene.disp) return;
+    if (motionReady()) settle();
+    else if (inMotion || scene.disp.type === 'shape' || scene.disp.overlap > 0.001) requestDraw();
   }, 160);
 }
 // ---- contiguous: whole-map bitmap used while panning/zooming (always complete and exactly aligned) ----
@@ -397,7 +437,7 @@ function extKey() {
     .join('|');
 }
 function buildExtent() {
-  if (!scene.disp || scene.disp.type !== 'shape' || scene.animating) return;
+  if (!scene.disp || scene.disp.type !== 'shape' || scene.moving) return;
   const key = extKey();
   if (EXT.key === key) return;
   const b = app.box || D.bbox,
@@ -414,7 +454,8 @@ function buildExtent() {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, c.width, c.height);
   ctx.setTransform(S, 0, 0, S, -b[0] * S, -b[1] * S);
-  paintScene(app.fit.k * Math.max(1, app.view.k), 'fills');
+  const k = app.fit.k * Math.max(1, app.view.k);
+  paintScene(k, 'fills', run(gather(k, 'fills')));
   ctx = saved;
   Object.assign(EXT, { key, S, x0: b[0], y0: b[1] });
 }
@@ -422,11 +463,15 @@ function scheduleExtent() {
   clearTimeout(extTimer);
   extTimer = setTimeout(buildExtent, 60);
 }
-export function renderBase() {
-  const { k, ox, oy } = T();
+export const renderBase = () => run(paintBase());
+function* paintBase(spread) {
+  const { k, ox, oy } = T(),
+    fromExtent = scene.disp.type === 'shape' && !scene.moving && app.interacting && EXT.key === extKey(),
+    part = fromExtent ? 'lines' : 'all',
+    ready = yield* gather(k, part, spread);
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, bcv.width, bcv.height);
-  if (scene.disp.type === 'shape' && !scene.animating && app.interacting && EXT.key === extKey()) {
+  if (fromExtent) {
     ctx.imageSmoothingEnabled = true;
     ctx.setTransform(
       (k * app.DPR) / EXT.S,
@@ -437,13 +482,10 @@ export function renderBase() {
       (EXT.y0 * k + oy) * app.DPR,
     );
     ctx.drawImage(EXT.canvas, 0, 0);
-    ctx.setTransform(app.DPR * k, 0, 0, app.DPR * k, app.DPR * ox, app.DPR * oy);
-    paintScene(k, 'lines');
-    return;
   }
   ctx.setTransform(app.DPR * k, 0, 0, app.DPR * k, app.DPR * ox, app.DPR * oy);
-  paintScene(k, 'all');
-  if (scene.disp.type === 'shape' && !scene.animating && !app.interacting && !motionReady()) scheduleExtent();
+  paintScene(k, part, ready);
+  if (scene.disp.type === 'shape' && !scene.moving && !app.interacting && !motionReady()) scheduleExtent();
 }
 // States whose counties are showing, each with its opacity, or null when the whole country shows.
 function visibleStates() {
@@ -456,14 +498,50 @@ function visibleStates() {
   return out;
 }
 // Strokes the arcs in `all`, or with the view limited to some states (vs), each visible state's own arcs at its opacity.
+const lineLists = (name, all, perState, vs) => (vs ? vs.map(([s, a]) => [perState[s], a, name + s]) : [[all, 1, name]]);
+function* cacheLines(name, pos, all, perState, vs) {
+  for (const [list, , key] of lineLists(name, all, perState, vs)) {
+    cachedArcs(key, pos, list);
+    yield;
+  }
+}
 function strokeLines(name, pos, all, perState, alpha, still, vs) {
-  for (const [list, a, key] of vs ? vs.map(([s, a]) => [perState[s], a, name + s]) : [[all, 1, name]]) {
+  for (const [list, a, key] of lineLists(name, all, perState, vs)) {
     ctx.globalAlpha = alpha * a;
     if (still) ctx.stroke(cachedArcs(key, pos, list));
     else strokeArcs(pos, list);
   }
 }
-function paintScene(k, part) {
+// Zoomed in this far, the borders between counties show.
+const countyLines = z => z > 2.5 && st.gran === 'county';
+// Everything paintScene needs that takes long to work out: { groups, mix, outline }.
+function* gather(k, part, spread) {
+  const ready = {},
+    { disp } = scene,
+    circles = disp.type === 'circ',
+    still = !scene.moving;
+  if (part === 'lines') {
+  } else if (circles && disp.overlap > 0.001)
+    ready.mix = (spread && motionReady() && (yield mixInWorkers(disp.c))) || mixCircles(disp.c, mixScale());
+  else if (still) ready.groups = yield* groupPaths(circles ? 'circ' : 'shape');
+  if (part === 'fills') return ready;
+  if (still && scene.lineShared && scene.lineAlpha > 0.01) {
+    const vs = visibleStates();
+    yield* cacheLines('stL', scene.lineShared, D.stateArcs, stArcs, vs);
+    if (countyLines(k / app.baseK)) yield* cacheLines('allL', scene.lineShared, D.allArcs, stAllArcs, vs);
+  }
+  if (scene.ringAlpha > 0.01) {
+    const hidden = i => hf(i) < 0.5;
+    if (scene.ringE) ready.outline = yield* expandedPath(scene.ringE, hidden);
+    else if (scene.outl && !circles && scene.dispL && scene.dispL.type === 'shape')
+      ready.outline =
+        scene.moving && scene.outl.gran === 'county'
+          ? yield* expandedPath(scene.outl.E, hidden)
+          : yield* outlinePath(scene.outl);
+  }
+  return ready;
+}
+function paintScene(k, part, ready) {
   const F = part !== 'lines',
     LN = part !== 'fills';
   // optional geographic state borders under circles
@@ -480,38 +558,24 @@ function paintScene(k, part) {
   if (!F) {
   } else if (scene.disp.type === 'circ' && scene.disp.overlap > 0.001) {
     const t = T();
-    drawCirclesBlended(scene.disp.c);
+    drawCirclesBlended(ready.mix);
     ctx.setTransform(app.DPR * t.k, 0, 0, app.DPR * t.k, app.DPR * t.ox, app.DPR * t.oy);
   } else if (scene.disp.type === 'circ') {
-    if (scene.animating) drawCirclesFlat(scene.disp.c);
+    if (scene.moving) drawCirclesFlat(scene.disp.c);
     else
-      for (const g of groupPaths('circ')) {
+      for (const g of ready.groups) {
         ctx.globalAlpha = g.a;
         ctx.fillStyle = g.col;
         ctx.fill(g.P);
       }
     ctx.globalAlpha = 1;
   } else {
-    if (!scene.animating && !scene.disp.paths) {
-      scene.disp.paths = [];
-      for (let i = 0; i < NC; i++) {
-        const P = new Path2D();
-        for (const r of countyRing[i]) {
-          const s = ringStart[r],
-            e = ringStart[r + 1];
-          P.moveTo(scene.disp.pos[2 * s], scene.disp.pos[2 * s + 1]);
-          for (let q = s + 1; q < e; q++) P.lineTo(scene.disp.pos[2 * q], scene.disp.pos[2 * q + 1]);
-          P.closePath();
-        }
-        scene.disp.paths.push(P);
-      }
-    }
     // the hairline stroke hides seams between touching contiguous shapes; fade it out as shapes become circles so the last frame matches the true arcs
-    const sw = scene.animating ? scene.lineAlpha : 1;
+    const sw = scene.moving ? scene.lineAlpha : 1;
     ctx.lineWidth = (0.35 * sw) / k;
     ctx.lineJoin = 'round';
-    if (scene.disp.paths && !scene.animating) {
-      for (const g of groupPaths('shape')) {
+    if (!scene.moving) {
+      for (const g of ready.groups) {
         ctx.globalAlpha = g.a;
         ctx.fillStyle = ctx.strokeStyle = g.col;
         ctx.fill(g.P);
@@ -533,8 +597,8 @@ function paintScene(k, part) {
   }
   if (LN && scene.lineShared && scene.lineAlpha > 0.01) {
     ctx.lineJoin = 'round';
-    const still = !scene.animating;
-    if (z > 2.5 && st.gran === 'county') {
+    const still = !scene.moving;
+    if (countyLines(z)) {
       ctx.strokeStyle = dark ? 'rgba(0,0,0,.35)' : 'rgba(255,255,255,.45)';
       ctx.lineWidth = 0.5 / k;
       strokeLines('allL', scene.lineShared, D.allArcs, stAllArcs, scene.lineAlpha, still, vs);
@@ -549,19 +613,13 @@ function paintScene(k, part) {
     ctx.globalAlpha = scene.ringAlpha;
     if (scene.ringE) {
       whiteLine(k, 0.9);
-      ctx.stroke(expandedPath(scene.ringE, i => hf(i) < 0.5));
+      ctx.stroke(ready.outline);
     } else if (scene.outl && scene.disp.type === 'shape' && scene.dispL && scene.dispL.type === 'shape') {
       whiteLine(k, scene.outl.gran === 'state' ? 1.3 : 0.8);
-      ctx.stroke(
-        scene.animating
-          ? scene.outl.gran === 'county'
-            ? expandedPath(scene.outl.E, i => hf(i) < 0.5)
-            : outlinePath(scene.outl)
-          : outlinePath(scene.outl),
-      );
+      ctx.stroke(ready.outline);
     } else if (scene.ringC && scene.disp.type === 'circ') {
       whiteLine(k, 0.9);
-      if (scene.animating) {
+      if (scene.moving) {
         ctx.beginPath();
         const c = scene.disp.c;
         for (let i = 0; i < NC; i++) {
@@ -589,20 +647,54 @@ export function requestDraw() {
 export function draw() {
   document.getElementById('zout').disabled = app.view.k <= 1;
   if (!scene.disp) return;
-  if ((scene.animating || app.interacting) && motionReady()) {
-    const t = T();
-    drawMotion(describeFrame(t), parts => showFrame(parts, t), draw);
-    return;
-  }
-  drawStill();
+  if (!motionReady()) return drawStill();
+  const t = T();
+  settling++;
+  scene.settled = false;
+  drawMotion(describeFrame(t), parts => showFrame(parts, t), draw);
+  if (!scene.moving && !app.interacting) settle();
 }
 // Draws the current state with the canvas, before returning.
 function drawStill() {
   if (!scene.disp) return;
+  settling++;
+  renderBase();
+  showStill();
+}
+function showStill() {
   cancelMotion();
   inMotion = null;
-  renderBase();
+  scene.settled = true;
   drawOverlay();
+}
+// Replaces the workers' picture of a map that stopped moving with the canvas's own, which takes so long to work out that
+// it's spread over many short steps. Anything that changes the picture meanwhile starts it over.
+let settling = 0; // goes up whenever a still picture in the making is out of date
+function settle() {
+  const mine = ++settling;
+  let steps = null;
+  const go = answer => {
+    if (mine !== settling) return;
+    const from = performance.now(),
+      was = ctx;
+    ctx = spare.getContext('2d');
+    if (!steps) {
+      ctx.globalAlpha = 1;
+      steps = paintBase(true);
+    }
+    let step;
+    do {
+      step = steps.next(answer);
+      answer = undefined;
+    } while (!step.done && !step.value && performance.now() - from < 5);
+    ctx = was;
+    if (step.value) return void step.value.then(go, () => go(null));
+    if (!step.done) return void setTimeout(go);
+    [bcv, spare] = [spare, bcv];
+    ctx = bcv.getContext('2d');
+    showStill();
+  };
+  setTimeout(go, 40);
 }
 export function drawOverlay() {
   mctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -745,6 +837,41 @@ function colorBlocks(color, alpha) {
   return (blocks = { ver: app.colorVer, disp: scene.disp, order, groups: Uint32Array.from(groups) });
 }
 let mixLut = null; // LUT as numbers
+// Overlapping circles as an operation for the painter.
+function mixOp(c) {
+  if (!mixLut) mixLut = Uint32Array.from({ length: LUTN + 1 }, (_, i) => packed(LUT.subarray(3 * i, 3 * i + 3), 0));
+  const value = new Float64Array(NC),
+    alpha = new Float64Array(NC);
+  for (let i = 0; i < NC; i++) {
+    value[i] = dispT(i);
+    alpha[i] = hf(i);
+  }
+  return { op: 'blend', c, votes: scene.colV, value, none: scene.colN, alpha, lut: keep(mixLut), blank: packed(NONERGB, 0) }; // prettier-ignore
+}
+// Whether this browser's canvas lets the background shine through where two shapes share an edge. Those that take several
+// samples per pixel (Chrome with a GPU) don't, and the ones that work with coverage do. The workers follow its example.
+let seams = true;
+export function lookForSeams() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 320; // large enough to be drawn like the map is
+  const g = c.getContext('2d');
+  g.lineWidth = 0.35;
+  for (const shape of [
+    [10, 10, 150.3, 10, 157.7, 310, 10, 310, 40, 160],
+    [150.3, 10, 310, 10, 280, 160, 310, 310, 157.7, 310],
+  ]) {
+    // prettier-ignore
+    g.beginPath();
+    for (let i = 0; i < shape.length; i += 2) g.lineTo(shape[i], shape[i + 1]);
+    g.closePath();
+    g.fill();
+    g.stroke();
+  }
+  const { data } = g.getImageData(140, 20, 30, 280);
+  let missing = 0;
+  for (let i = 3; i < data.length; i += 4) missing += 255 - data[i];
+  return (seams = missing > 0.03 * 255 * 280);
+}
 // Describes what paintScene(k, 'all') would draw now, for the paint workers.
 function describeFrame({ k, ox, oy }) {
   const ops = [],
@@ -752,7 +879,7 @@ function describeFrame({ k, ox, oy }) {
     disp = scene.disp,
     vs = visibleStates(),
     z = k / app.baseK,
-    still = !scene.animating;
+    still = !scene.moving;
   const color = new Uint32Array(NC),
     alpha = new Float32Array(NC);
   for (let i = 0; i < NC; i++) {
@@ -761,26 +888,23 @@ function describeFrame({ k, ox, oy }) {
   }
   const lines = (move, all, perState, width, color, alpha) => {
     for (const [list, a] of vs ? vs.map(([s, a]) => [perState[s], a]) : [[all, 1]])
-      ops.push({ op: 'lines', a: keep(move.from), b: keep(move.to), at: move.at, starts: keepList(D.arcOff), list: keepList(list), closed: false, width: width * px, skip: 0.25, color, alpha: alpha * a }); // prettier-ignore
+      ops.push({ op: 'lines', a: keep(move.from), b: keep(move.to), at: move.at, starts: keepList(D.arcOff), list: keepList(list), closed: false, width: width * px, slack: 0.05, color, alpha: alpha * a }); // prettier-ignore
   };
   const bA = st.borders ? 1 - scene.lineAlpha : 0;
   if (bA > 0.01)
     lines({ from: shared.geo, to: shared.geo, at: 0 }, D.stateArcs, stArcs, 1.3 * Math.min(1.6, Math.sqrt(z)), dark ? WHITE : packed([0, 0, 0]), (dark ? 0.55 : 0.5) * bA); // prettier-ignore
   if (disp.type === 'circ' && disp.overlap > 0.001) {
-    if (!mixLut) mixLut = Uint32Array.from({ length: LUTN + 1 }, (_, i) => packed(LUT.subarray(3 * i, 3 * i + 3), 0));
-    const value = new Float64Array(NC);
-    for (let i = 0; i < NC; i++) value[i] = dispT(i);
-    ops.push({ op: 'blend', c: disp.c, votes: scene.colV, value, none: scene.colN, alpha: Float64Array.from({ length: NC }, (_, i) => hf(i)), lut: keep(mixLut), blank: packed(NONERGB, 0) }); // prettier-ignore
+    ops.push(mixOp(disp.c));
   } else if (disp.type === 'circ') ops.push({ op: 'circles', c: disp.c, color, alpha });
   else {
     const { first, starts, sign, alone, each, rings } = countyShapes(),
       own = still ? colorBlocks(color, alpha) : null,
       stroke = still ? 1 : scene.lineAlpha,
       { from, to, at } = disp.move;
-    ops.push({ op: 'shapes', a: keep(from), b: keep(to), at, starts: keep(starts), rings: keep(rings), first: keep(first), sign: keep(sign), order: keep(own ? own.order : alone), groups: keep(own ? own.groups : each), color, alpha, stroke: stroke > 0.01 ? 0.35 * stroke * px : 0 }); // prettier-ignore
+    ops.push({ op: 'shapes', a: keep(from), b: keep(to), at, starts: keep(starts), rings: keep(rings), first: keep(first), sign: keep(sign), order: keep(own ? own.order : alone), groups: keep(own ? own.groups : each), color, alpha, stroke: stroke > 0.01 ? 0.35 * stroke * px : 0, seams }); // prettier-ignore
   }
   if (scene.lines && scene.lineAlpha > 0.01) {
-    if (z > 2.5 && st.gran === 'county')
+    if (countyLines(z))
       lines(scene.lines, D.allArcs, stAllArcs, 0.5, dark ? packed([0, 0, 0]) : WHITE, (dark ? 0.35 : 0.45) * scene.lineAlpha); // prettier-ignore
     lines(scene.lines, D.stateArcs, stArcs, 1.3 * Math.min(2, Math.sqrt(z)), dark ? packed([20, 20, 22]) : WHITE, 0.95 * scene.lineAlpha); // prettier-ignore
   }
@@ -792,11 +916,11 @@ function describeFrame({ k, ox, oy }) {
       return Uint32Array.from(countyRing.flatMap((rs, i) => (hf(i) < 0.5 ? [] : rs)));
     };
     const outlines = (move, starts, list, width) =>
-      ops.push({ op: 'lines', a: keep(move.from), b: keep(move.to), at: move.at, starts, list, closed: st.gran === 'county', width: width * px, skip: 0.25, color: WHITE, alpha: white }); // prettier-ignore
+      ops.push({ op: 'lines', a: keep(move.from), b: keep(move.to), at: move.at, starts, list, closed: st.gran === 'county', width: width * px, slack: 0.05, color: WHITE, alpha: white }); // prettier-ignore
     const o = scene.outl;
     if (scene.ringMove) outlines(scene.ringMove, keep(countyShapes().rings), shown(), 0.9);
     else if (o && disp.type === 'shape' && scene.dispL && scene.dispL.type === 'shape') {
-      if (o.gran === 'county' && scene.animating) outlines({ from: o.E, to: o.E, at: 0 }, keep(countyShapes().rings), shown(), 0.8); // prettier-ignore
+      if (o.gran === 'county' && scene.moving) outlines({ from: o.E, to: o.E, at: 0 }, keep(countyShapes().rings), shown(), 0.8); // prettier-ignore
       else {
         const l = o.gran === 'county' ? countyOutlines(o) : stateOutlines(o);
         l.at ??= Float32Array.from(l.pts);

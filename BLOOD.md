@@ -14,7 +14,7 @@ Heavy work in the site and the data pipeline, rewritten in [Blood](https://blood
 | `wasm/paint.blood`   | coverage to pixels, four at a time                                                   |
 | `wasm/exports.blood` | what JavaScript can call                                                             |
 
-**How it's used.** While the map moves (transitions, zooming, panning), `render.js` describes the frame, `motion.js` hands rows of it to up to four workers, and each worker draws its rows with the kernel. As soon as the map is still, the Canvas code draws it exactly as before. Without WebAssembly, SIMD, or module workers, everything is drawn with the Canvas code.
+**How it's used.** While the map moves (transitions, zooming, panning), `render.js` describes the frame, `motion.js` hands rows of it to up to four workers, and each worker draws its rows with the kernel. As soon as the map is still, the Canvas code draws it exactly as before, worked out in short steps so the page doesn't stall. The workers also mix the overlapping circles for the still map, since that gives the same bytes. Without WebAssembly, SIMD, or module workers, everything is drawn with the Canvas code.
 
 **Build and check**
 
@@ -26,9 +26,10 @@ npm run test:wasm    # overlapping circles against the original JavaScript, byte
 
 **Same picture?**
 
-- Still frames are drawn by the same code as before: no pixel differs.
+- Still frames are drawn by the same canvas calls as before, in one go: no pixel differs, with or without a GPU.
 - Overlapping circles are byte-identical to the original JavaScript.
-- Shapes, lines and circles in motion have slightly different edge pixels, because every anti-aliasing method rounds edges its own way. Chrome's software and GPU canvas also differ from each other. Measured on the same moving frames, the kernel is as close to either as they are to one another, and usually closer.
+- Shapes, lines and circles in motion have slightly different edge pixels, because every anti-aliasing method rounds edges its own way. Chrome's software and GPU canvas also differ from each other.
+- What must not differ is the look of touching shapes. Chrome with a GPU takes 4 samples per pixel, so two shapes that share an edge fill it completely. Canvases that work with coverage blend one edge over the other, and a little background shows through as a faint line. The kernel can do both: a shape either takes the free part of a pixel first (`Paint.beside`), or is blended over what's there. `lookForSeams()` in `render.js` tries it on the browser's own canvas and picks.
 
 ## Pipeline (native)
 

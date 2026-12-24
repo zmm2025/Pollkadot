@@ -72,10 +72,10 @@ priv fn segment(
 }
 
 /// Draws lines into the line buffer. `list` picks them, `start` splits the points into lines, which move from `a` to `b`.
-/// `box_a` and `box_b` hold their bounds. Points closer than `skip` pixels to the last one drawn are left out.
+/// `box_a` and `box_b` hold their bounds. Runs of points that stay within `slack` pixels of a straight line become one.
 @overflow(wrap)
 pub fn trace_lines(
-    v: View, a: [f32], b: [f32], box_a: [f32], box_b: [f32], start: [u32], list: [u32], closed: bool, r: f32, skip: f32,
+    v: View, a: [f32], b: [f32], box_a: [f32], box_b: [f32], start: [u32], list: [u32], closed: bool, r: f32, slack: f32,
     mut s: [f32], mut touched: [u64], w: u32, h: u32, sh: u32,
 ) {
     let reach: f32 = r + 0.5
@@ -87,16 +87,56 @@ pub fn trace_lines(
         let to: u64 = start[c + 1].to_u64()
         let fx: f32 = (a[2 * from] + (b[2 * from] - a[2 * from]) * v.e) * v.k + v.x
         let fy: f32 = (a[2 * from + 1] + (b[2 * from + 1] - a[2 * from + 1]) * v.e) * v.k + v.y
+        // (px, py) is where the straight run started and (qx, qy) the last point on it. Every point on the way narrows the
+        // wedge from (ux, uy) to (wx, wy) of directions that pass within `slack` of all of them.
         let px: f32 = fx
         let py: f32 = fy
+        let qx: f32 = fx
+        let qy: f32 = fy
+        let open: bool = true
+        let ux: f32 = 0.0
+        let uy: f32 = 0.0
+        let wx: f32 = 0.0
+        let wy: f32 = 0.0
         for k in from + 1..to {
             let x: f32 = (a[2 * k] + (b[2 * k] - a[2 * k]) * v.e) * v.k + v.x
             let y: f32 = (a[2 * k + 1] + (b[2 * k + 1] - a[2 * k + 1]) * v.e) * v.k + v.y
-            if (x - px).abs() + (y - py).abs() < skip && (closed || k + 1 < to) { continue }
-            segment(mut s, mut touched, w.to_i32(), h.to_i32(), sh, px, py, x, y, r)
-            px = x
-            py = y
+            let dx: f32 = x - px
+            let dy: f32 = y - py
+            // A point beside the wedge, or one that turns back, ends the run at the point before it.
+            let far: f32 = dx * dx + dy * dy
+            let gx: f32 = qx - px
+            let gy: f32 = qy - py
+            if !open && (ux * dy - uy * dx < 0.0 || wx * dy - wy * dx > 0.0 || far < gx * gx + gy * gy) {
+                segment(mut s, mut touched, w.to_i32(), h.to_i32(), sh, px, py, qx, qy, r)
+                px = qx
+                py = qy
+                dx = x - px
+                dy = y - py
+                far = dx * dx + dy * dy
+                open = true
+            }
+            if far > slack * slack {
+                // the directions that pass this point on either side at distance `slack`
+                let t: f32 = slack / (far - slack * slack).sqrt()
+                let ax: f32 = dx + dy * t
+                let ay: f32 = dy - dx * t
+                let bx: f32 = dx - dy * t
+                let by: f32 = dy + dx * t
+                if open || ux * ay - uy * ax > 0.0 {
+                    ux = ax
+                    uy = ay
+                }
+                if open || wx * by - wy * bx < 0.0 {
+                    wx = bx
+                    wy = by
+                }
+                open = false
+            }
+            qx = x
+            qy = y
         }
-        if closed { segment(mut s, mut touched, w.to_i32(), h.to_i32(), sh, px, py, fx, fy, r) }
+        segment(mut s, mut touched, w.to_i32(), h.to_i32(), sh, px, py, qx, qy, r)
+        if closed { segment(mut s, mut touched, w.to_i32(), h.to_i32(), sh, qx, qy, fx, fy, r) }
     }
 }

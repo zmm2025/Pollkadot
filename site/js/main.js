@@ -13,7 +13,7 @@ import * as interaction from './interaction.js';
 import * as ui from './ui.js';
 import { app, scene, st } from './state.js';
 import { D, loadCoreData, loadPlaces } from './data.js';
-import { resizeMap } from './render.js';
+import { lookForSeams, resizeMap } from './render.js';
 import { startMotion } from './motion.js';
 import { drawLegend } from './legend.js';
 import { chipFades, pick, readHash } from './ui.js';
@@ -67,7 +67,7 @@ try {
       const h = readHash(location.hash.slice(1));
       if (h.contest && (h.contest !== st.contest || h.region !== st.region)) pick(h.contest, h.region);
     });
-    startMotion();
+    startMotion().then(lookForSeams);
     // Cities are extra detail for the tooltip, so a failed load only leaves them out.
     loadPlaces().then(
       () => app.sel >= 0 && updateTip(),

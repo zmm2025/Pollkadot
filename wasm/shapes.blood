@@ -249,7 +249,8 @@ priv fn side(mut f: [f32], mut s: [f32], mut touched: [u64], stride: i32, sh: u3
 @overflow(wrap)
 pub fn fill_shapes(
     v: View, a: [f32], b: [f32], ba: [f32], bb: [f32], rings: [u32], first: [u32], sign: [f32], order: [u32],
-    groups: [u32], color: [u32], alpha: [f32], sw: f32, mut pts: [f32], mut f: [f32], mut s: [f32], mut touched: [u64], mut dst: [u32], w: u32, h: u32,
+    groups: [u32], color: [u32], alpha: [f32], sw: f32, least: f32, mut pts: [f32], mut f: [f32], mut s: [f32], mut touched: [u64],
+    mut dst: [u32], w: u32, h: u32,
 ) {
     let wf: f32 = (w - 2).to_f32()
     let hf: f32 = (h - 2).to_f32()
@@ -303,7 +304,7 @@ pub fn fill_shapes(
             let o: u64 = (y * bw).to_u64()
             let e: u64 = o + bw.to_u64()
             let l: u64 = ((y0 + y) * w.to_i32() + bx).to_u64()
-            resolve(mut f[o..e], mut s[o..e], mut dst[l..l + bw.to_u64()], t, sh, paint, cap)
+            resolve(mut f[o..e], mut s[o..e], mut dst[l..l + bw.to_u64()], t, sh, paint, cap, least)
         }
     }
 }

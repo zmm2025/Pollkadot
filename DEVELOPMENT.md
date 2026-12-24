@@ -170,7 +170,9 @@ Code is formatted with Prettier (`npm run format`, settings in `.prettierrc.json
 - **Projection**: Census Albers USA (d3-style composite), precomputed in the pipeline.
 - **Rendering**: Canvas2D for the still map, and the drawing kernel in workers while it moves.
   - **In motion** (transitions, panning, zooming), `draw()` describes the frame (`describeFrame`) and the paint workers draw it with `map.wasm`. `paintScene` and `describeFrame` must stay in step: whatever one draws, the other has to draw too. Without workers, WebAssembly or SIMD, `motionReady()` stays false and `paintScene` draws moving frames as well, with the cheaper paths below. See [BLOOD.md](BLOOD.md).
-  - `renderBase`/`paintScene(k, part)` draws fills grouped by color into cached `Path2D`s (`groupPaths`), then white lines.
+  - **When it stops**, the last frame from the workers stays up while `settle()` works out the still map (`gather`) in steps of at most 5 ms, then paints it with the canvas and swaps it in. `scene.moving` is true during a transition, and `pollkadot.animating` stays true until the still map is up, which is what the tests wait for. All canvas calls of one picture have to be in one task: with a GPU, Chrome finishes a canvas after every task, and edges on either side of that come out differently.
+  - `lookForSeams()` checks once whether the browser's canvas leaves faint lines between shapes that touch, and the kernel does the same.
+  - `renderBase`/`paintScene(k, part, ready)` draws fills grouped by color into cached `Path2D`s (`groupPaths`), then white lines.
   - In contiguous mode, panning and zooming reuse a whole-map extent bitmap for fills (`buildExtent`/`EXT`) and stroke lines live, so the bitmap never drifts out of alignment.
   - **Circles in place** blends overlaps per pixel in OKLab, weighted by votes (`drawCirclesBlended`, lower resolution while interacting).
   - Draws are coalesced with `requestDraw` (one per animation frame). `markInteracting` switches to the cheap paths while the user is interacting.

@@ -77,7 +77,7 @@ function dropOld() {
 
 // ---- frames ----
 // Draws a frame when the workers are free. Only the newest one waits; older ones that never started are skipped.
-// `shown` gets the finished parts, { px, x, y, w, h } with the picture's own size and where it goes.
+// `shown` gets the finished parts, { image, x, y, clip }: a picture, where its corner goes and which part of it counts.
 export function drawMotion(frame, shown, failed) {
   serial++;
   wanted = { frame, shown, failed };
@@ -134,8 +134,9 @@ function finishPart(i, m) {
   if (--job.left) return;
   current = null;
   if (job.shown) {
+    const pad = job.frame.raw ? 0 : PAD;
     job.shown(
-      job.parts.map(p => ({ image: new ImageData(p.px, p.width, p.height), x: -PAD, y: p.y0 - PAD, clip: [PAD, PAD, job.frame.w, p.y1 - p.y0] })), // prettier-ignore
+      job.parts.map(p => ({ image: new ImageData(p.px, p.width, p.height), x: -pad, y: p.y0 - pad, clip: [pad, pad, job.frame.w, p.y1 - p.y0] })), // prettier-ignore
     );
   }
   for (const p of job.parts) workers[p.worker].spare = p.px.buffer;

@@ -53,7 +53,7 @@ for (const [metric, key] of Object.keys(D.weights)
       sums = [0, 1, 2].map(() => kernel.zeros(Float32Array, n)),
       out = kernel.make(Uint32Array, n),
       blocks = [c, votes, value, none, alpha, lut].map(a => kernel.put(a));
-    kernel.call('blend_add', ...blocks.slice(0, 5), v.k * v.scale, v.k, v.ox, v.oy, v.scale, ...sums, v.w, v.h);
+    kernel.call('blend_add', ...blocks.slice(0, 5), v.k * v.scale, v.k, v.ox, v.oy, v.scale, ...sums, v.w, v.h, 0);
     kernel.call('blend_pixels', ...sums, blocks[5], blank, out);
     const want = blendReference({ c, votes, value, none, alpha, NC, ...v, LUT, LUTN, NONERGB }),
       got = new Uint8Array(kernel.fn.memory.buffer, out.p, 4 * n);

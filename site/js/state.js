@@ -45,7 +45,7 @@ export const app = {
   baseK: 1, // `fit.k` for the whole map, so line widths and detail follow the zoom relative to the national view
 };
 
-// What's currently on screen. Only transition.js changes these; render.js draws them.
+// What's currently on screen. Only transition.js changes these (but `settled`); render.js draws them.
 export const scene = {
   disp: null, // displayed geometry: {type:'circ', c, overlap} or {type:'shape', pos}
   dispL: null, // the layout `disp` came from (or is heading to)
@@ -65,7 +65,12 @@ export const scene = {
   get ringE() {
     return this.ringMove && this.ringMove.now;
   },
-  animating: false, // true while a transition is running
+  moving: false, // true while a transition is running
+  settled: true, // false while the picture comes from the paint workers, until render.js has drawn the exact still one
+  // true until the map is still and drawn exactly; the tests wait for this
+  get animating() {
+    return this.moving || !this.settled;
+  },
   vis: null, // per-county opacity when the view is limited to one state (fades during transitions), or null
   region: null, // the `st.region` on screen
 };

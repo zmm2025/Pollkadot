@@ -4,11 +4,14 @@
 //   { w, h, k, x, y, bg, ops }   size in device pixels, map-to-pixel transform, background colour, list of operations
 // Operations (geometry moves in straight lines from `a` to `b`, `at` 0..1 of the way):
 //   shapes   filled outlines with a thin line around them in the same colour: a, b, at, starts (first point of each shape),
-//            rings, first (first ring of each shape), sign, order, groups, color, alpha, stroke
-//   lines    lines of one colour, all in one layer: a, b, at, starts, list, closed, width, skip, color, alpha
+//            rings, first (first ring of each shape), sign, order, groups, color, alpha, stroke, seams (true to let what's
+//            behind shine through a little where two shapes touch, as some browsers do)
+//   lines    lines of one colour, all in one layer: a, b, at, starts, list, closed, width, slack, color, alpha
 //   circles  filled circles: c, color, alpha
 //   rings    circle outlines of one colour: c, r, shown, width, least, color, alpha
 //   blend    overlapping circles that mix: c, votes, value, none, alpha, lut, blank
+// A frame with `raw` instead of `ops` is one blend operation, and gives its bare pixels, not multiplied by their opacity and
+// without spare ones around them.
 // Colours are 0xAABBGGRR numbers. Arrays are typed arrays, or { ref } for one sent to the worker earlier.
 
 export const PAD = 4; // spare pixels around every buffer: the kernel may leave its outermost ones incomplete
@@ -85,8 +88,28 @@ export class Painter {
     }
     if (!this.points) this.points = this.k.make(Float32Array, 1 << 17);
   }
+  // Works out the colours of overlapping circles. `view` is the scale of the radii, then the transform of the page and
+  // the pixels per page unit.
+  mix(op, view, width, height, top, out) {
+    const sums = [this.buf.share, this.buf.votes, this.buf.edge].map(b => ({ p: b.p, n: width * height }));
+    this.k.call('blend_add', ...[op.c, op.votes, op.value, op.none, op.alpha].map(a => this.in(a)), ...view, ...sums, width, height, top); // prettier-ignore
+    this.k.call('blend_pixels', ...sums, this.in(op.lut), op.blank, out);
+  }
+  paintRaw({ w, k, ox, oy, scale, raw }, y0, y1) {
+    const height = y1 - y0,
+      out = { p: 0, n: w * height };
+    this.reserve(w, height);
+    out.p = this.buf.mix.p;
+    this.mix(raw, [k * scale, k, ox, oy, scale], w, height, y0, out);
+    this.done();
+    return { px: new Uint8Array(this.k.fn.memory.buffer, out.p, 4 * out.n), width: w, height };
+  }
+  done() {
+    for (const t of this.temps.splice(0)) this.k.free(t);
+  }
   // Paints rows y0..y1 of a frame. Gives { px, width, height }: RGBA bytes with PAD spare pixels on every side.
   paint(frame, y0, y1) {
+    if (frame.raw) return this.paintRaw(frame, y0, y1);
     const { shift, width } = rowSize(frame.w),
       height = y1 - y0 + 2 * PAD;
     this.reserve(width, height);
@@ -102,25 +125,26 @@ export class Painter {
     for (const op of frame.ops) {
       const view = [op.at ?? 0, frame.k, x, y];
       if (op.op === 'shapes') {
-        const { a, b } = op;
+        const { a, b } = op,
+          layer = cut(this.buf.mix, n);
+        new Uint32Array(this.k.fn.memory.buffer, layer.p, n).fill(0);
         this.k.call('fill_shapes', ...view, this.in(a), this.in(b), this.box(a, op.starts), this.box(b, op.starts),
-          this.in(op.rings), this.in(op.first), this.in(op.sign), this.in(op.order), this.in(op.groups), this.in(op.color), this.in(op.alpha), op.stroke, this.points,
-          this.buf.fill, this.buf.edge, rows, px, width, height); // prettier-ignore
+          this.in(op.rings), this.in(op.first), this.in(op.sign), this.in(op.order), this.in(op.groups), this.in(op.color), this.in(op.alpha), op.stroke, op.seams ? 1 : 1 / 512,
+          this.points, this.buf.fill, this.buf.edge, rows, layer, width, height); // prettier-ignore
+        this.k.call('lay', layer, px);
       } else if (op.op === 'circles') {
         const c = this.in(op.c);
         this.k.call('fill_circles', ...view, c, c, this.in(op.color), this.in(op.alpha), this.buf.fill, this.buf.edge, rows, px, width, height); // prettier-ignore
       } else if (op.op === 'blend') {
-        const mix = cut(this.buf.mix, n),
-          sums = [this.buf.share, this.buf.votes, this.buf.edge].map(b => cut(b, n));
-        this.k.call('blend_add', this.in(op.c), this.in(op.votes), this.in(op.value), this.in(op.none), this.in(op.alpha), frame.k, frame.k, x, y, 1, ...sums, width, height); // prettier-ignore
-        this.k.call('blend_pixels', ...sums, this.in(op.lut), op.blank, mix);
+        const mix = cut(this.buf.mix, n);
+        this.mix(op, [frame.k, frame.k, x, y, 1], width, height, 0, mix);
         this.k.call('blend_over', mix, px);
       } else {
         const half = op.width / 2;
         if (op.op === 'lines') {
           const { a, b } = op;
           this.k.call('trace_lines', ...view, this.in(a), this.in(b), this.box(a, op.starts), this.box(b, op.starts),
-            this.in(op.starts), this.in(op.list), op.closed ? 1 : 0, half, op.skip, line, lineRows, width, height, shift); // prettier-ignore
+            this.in(op.starts), this.in(op.list), op.closed ? 1 : 0, half, op.slack, line, lineRows, width, height, shift); // prettier-ignore
         } else {
           const c = this.in(op.c),
             r = this.in(op.r);
@@ -129,7 +153,7 @@ export class Painter {
         this.k.call('ink', line, lineRows, px, width, shift, op.color, op.alpha);
       }
     }
-    for (const t of this.temps.splice(0)) this.k.free(t);
+    this.done();
     return { px: new Uint8Array(this.k.fn.memory.buffer, px.p, 4 * n), width, height };
   }
 }

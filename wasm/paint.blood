@@ -8,6 +8,14 @@ pub fn bits(v: simd<f32, 4>) -> simd<u32, 4> {
     std.simd.u32x4.load(t, 0)
 }
 
+/// Whole numbers below 2^23 as floats.
+@inline(always)
+pub fn real(v: simd<u32, 4>) -> simd<f32, 4> {
+    let t: [u8; 16] = [0; 16]
+    std.simd.u32x4.store(v | std.simd.u32x4.splat(0x4b000000), mut t, 0)
+    std.simd.f32x4.load(t, 0) - std.simd.f32x4.splat(8388608.0)
+}
+
 /// The square root of each lane, to within 0.2%: close enough for distances of a few pixels, and one step for all 4 lanes.
 @inline(always) @overflow(wrap)
 pub fn root(x: simd<f32, 4>) -> simd<f32, 4> {
@@ -57,15 +65,34 @@ pub fn Paint.over(p: Paint, mut d: [u32], i: u64, q: simd<u32, 4>) {
     std.simd.u32x4.store_slice(rb | ag, mut d, i)
 }
 
+/// Paints 4 pixels, `q` / 256 opaque, leaving `clear` of each. Covers what was there only where there is no room beside it.
+@inline(always) @overflow(wrap)
+priv fn Paint.beside(p: Paint, mut d: [u32], i: u64, q: simd<u32, 4>, clear: simd<f32, 4>, floor: simd<f32, 4>) {
+    let m: simd<u32, 4> = std.simd.u32x4.splat(0x00ff00ff)
+    let half: simd<u32, 4> = std.simd.u32x4.splat(0x00800080)
+    let eight: simd<u32, 4> = std.simd.u32x4.splat(8)
+    let o: simd<u32, 4> = std.simd.u32x4.load_slice(d, i)
+    let had: simd<f32, 4> = std.simd.f32x4.max(floor, real(o >> std.simd.u32x4.splat(24)) * std.simd.f32x4.splat(0.003921569))
+    // rounded down, so that two parts never add up to more than a whole
+    let left: simd<f32, 4> = std.simd.f32x4.min(clear / had, std.simd.f32x4.splat(1.0))
+    let r: simd<u32, 4> = weights(left - std.simd.f32x4.splat(0.00195))
+    let rb: simd<u32, 4> = (((o & m) * r + p.rb * q + half) >> eight) & m
+    let ag: simd<u32, 4> = (((o >> eight) & m) * r + p.ag * q + half) & ~m
+    std.simd.u32x4.store_slice(rb | ag, mut d, i)
+}
+
 /// Turns one row of a shape's buffers into coverage, paints it over `d` and clears it.
 /// `f` holds differences whose running sum is the fill's coverage, `s` the outline's coverage, at most `cap`.
 /// `touched` has a bit for each block of `1 << sh` pixels where either holds something.
+/// Where a shape covers part of a pixel, it takes the part nothing covers yet before it hides what is there, so shapes
+/// that share an edge leave no gap. `least` is the smallest coverage to assume there already: 1 turns that off.
 @overflow(wrap)
-pub fn resolve(mut f: [f32], mut s: [f32], mut d: [u32], touched: u64, sh: u32, paint: Paint, cap: f32) {
+pub fn resolve(mut f: [f32], mut s: [f32], mut d: [u32], touched: u64, sh: u32, paint: Paint, cap: f32, least: f32) {
     let one: simd<f32, 4> = std.simd.f32x4.splat(1.0)
     let zero: simd<f32, 4> = std.simd.f32x4.splat(0.0)
     let most: simd<f32, 4> = std.simd.f32x4.splat(cap)
     let full: simd<u32, 4> = std.simd.u32x4.splat(256)
+    let floor: simd<f32, 4> = std.simd.f32x4.splat(least)
     let sum: simd<f32, 4> = zero
     let at: u64 = 0
     let left: u64 = touched
@@ -98,11 +125,12 @@ pub fn resolve(mut f: [f32], mut s: [f32], mut d: [u32], touched: u64, sh: u32, 
             sum = std.simd.f32x4.splat(std.simd.f32x4.lane(v, 3))
             let g: simd<f32, 4> = std.simd.f32x4.min(std.simd.f32x4.max(v, zero - v), one) * paint.alpha
             let h: simd<f32, 4> = std.simd.f32x4.min(std.simd.f32x4.load_slice(s, at), most) * paint.alpha
-            let q: simd<u32, 4> = weights(one - (one - g) * (one - h))
+            let clear: simd<f32, 4> = (one - g) * (one - h)
+            let q: simd<u32, 4> = weights(one - clear)
             std.simd.f32x4.store_slice(zero, mut f, at)
             std.simd.f32x4.store_slice(zero, mut s, at)
             if std.simd.boolx4.all(q == full) { std.simd.u32x4.store_slice(paint.px, mut d, at) }
-            else { paint.over(mut d, at, q) }
+            else { paint.beside(mut d, at, q, clear, floor) }
             at += 4
         }
     }
@@ -128,5 +156,30 @@ pub fn ink(mut s: [f32], mut touched: [u64], mut d: [u32], w: u32, sh: u32, colo
                 at += 4
             }
         }
+    }
+}
+
+/// Lays a picture whose colours are multiplied by their opacity over `dst`.
+@overflow(wrap)
+pub fn lay(src: [u32], mut dst: [u32]) {
+    let m: simd<u32, 4> = std.simd.u32x4.splat(0x00ff00ff)
+    let half: simd<u32, 4> = std.simd.u32x4.splat(0x00800080)
+    let eight: simd<u32, 4> = std.simd.u32x4.splat(8)
+    let solid: simd<u32, 4> = std.simd.u32x4.splat(0xff000000)
+    let zero: simd<u32, 4> = std.simd.u32x4.splat(0)
+    let o: u64 = 0
+    while o + 4 <= src.len() {
+        let p: simd<u32, 4> = std.simd.u32x4.load_slice(src, o)
+        let a: simd<u32, 4> = p >> std.simd.u32x4.splat(24)
+        if std.simd.boolx4.all(p >= solid) { std.simd.u32x4.store_slice(p, mut dst, o) }
+        else if !std.simd.boolx4.all(p == zero) {
+            let d: simd<u32, 4> = std.simd.u32x4.load_slice(dst, o)
+            // 255 - a, stretched to 0..256 so that opaque pixels stay as they are
+            let r: simd<u32, 4> = std.simd.u32x4.splat(256) - a - (a >> std.simd.u32x4.splat(7))
+            let rb: simd<u32, 4> = (((d & m) * r) >> eight) & m
+            let g: simd<u32, 4> = (((d >> eight) & m) * r) & ~m
+            std.simd.u32x4.store_slice((p + (rb | g)) | solid, mut dst, o)
+        }
+        o += 4
     }
 }
