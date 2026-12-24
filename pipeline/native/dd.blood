@@ -1,0 +1,44 @@
+/// Double-double arithmetic, for the few constants that need more than one f64 of precision.
+namespace native.dd
+
+/// The unevaluated sum hi + lo, with |lo| at most half a unit in the last place of hi.
+@derive(Copy)
+pub struct Dd { hi: f64, lo: f64 }
+
+pub fn of(x: f64) -> Dd { Dd { hi: x, lo: 0.0 } }
+
+priv fn quick(a: f64, b: f64) -> Dd {
+    let s: f64 = a + b
+    Dd { hi: s, lo: b - (s - a) }
+}
+
+pub fn add(a: Dd, b: Dd) -> Dd {
+    let s: f64 = a.hi + b.hi
+    let v: f64 = s - a.hi
+    let e: f64 = (a.hi - (s - v)) + (b.hi - v)
+    quick(s, e + a.lo + b.lo)
+}
+
+pub fn mul(a: Dd, b: Dd) -> Dd {
+    let p: f64 = a.hi * b.hi
+    let e: f64 = std.f64.fma(a.hi, b.hi, -p)
+    quick(p, e + (a.hi * b.lo + a.lo * b.hi))
+}
+
+pub fn neg(a: Dd) -> Dd { Dd { hi: -a.hi, lo: -a.lo } }
+
+pub fn div(a: Dd, b: Dd) -> Dd {
+    let q1: f64 = a.hi / b.hi
+    let r: Dd = add(a, neg(mul(b, of(q1))))
+    let q2: f64 = r.hi / b.hi
+    let r2: Dd = add(r, neg(mul(b, of(q2))))
+    let q3: f64 = r2.hi / b.hi
+    let q: Dd = quick(q1, q2)
+    add(q, of(q3))
+}
+
+pub fn sqrt(a: Dd) -> Dd {
+    let x: f64 = a.hi.sqrt()
+    let r: Dd = add(a, neg(mul(of(x), of(x))))
+    quick(x, r.hi / (2.0 * x))
+}

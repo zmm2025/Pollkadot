@@ -1,0 +1,9 @@
+Package {
+    name: "native"
+    version: "0.1.0"
+    entry: "native.main"
+    ffi: Ffi {
+        symbols: ["cos", "sin"]
+        linux: Link { libs: ["m"] }
+    }
+}

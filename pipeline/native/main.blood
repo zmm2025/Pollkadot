@@ -1,0 +1,48 @@
+namespace native
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args: Vec<str> = std.os.args()
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("usage: pollkadot-native cartogram|circles|dpmask IN OUT")
+        return 2
+    }
+    provide { std.tasks.PoolTasks, native.fft.Libm } {
+        let ok: bool = try { run(args[0], args[1], args[2])?; true } catch {
+            std.sys.IoError { .. } => fail_with("cannot read or write a file")
+            native.io.Bad { what } => fail_with(what)
+        }
+        if ok { 0 } else { 1 }
+    }
+}
+
+fn fail_with(what: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("pollkadot-native: $what")
+    false
+}
+
+fn run(cmd: str, src: str, dst: str) needs { std.sys.Fs, std.tasks.Tasks, native.fft.Libm } fails { std.sys.IoError, native.io.Bad } {
+    let r: native.io.Reader = native.io.Reader.open(src)?
+    let w: native.io.Writer = native.io.Writer.new()
+    if cmd == "dct" { dct_probe(mut r, mut w)? } else { fail native.io.Bad { what: "unknown command $cmd" } }
+    w.save(dst)?
+}
+
+fn dct_probe(mut r: native.io.Reader, mut w: native.io.Writer) needs { native.fft.Libm } fails { native.io.Bad } {
+    let kind: Vec<u64> = r.u64s()?
+    let xs: Vec<f64> = r.f64s()?
+    let n: u64 = xs.len() / 4
+    let p: native.fft.Plan = native.fft.Plan.new(n)
+    let s: native.fft.Scratch = p.scratch()
+    let c: Vec<simd<f64, 4>> = []
+    for i in 0..n { c.push(std.simd.f64x4.load_slice(xs, i * 4)) }
+    let fct: f64 = std.f64.from_bits(kind[1] << 32 | kind[2])
+    let t0: u64 = std.perf.now_ns()
+    let reps: u64 = 200
+    for _ in 0..reps { if kind[0] == 2 { p.dct2(mut c, mut s, fct) } else { p.dct3(mut c, mut s, fct) } }
+    let t1: u64 = std.perf.now_ns()
+    for i in 0..n { c[i] = std.simd.f64x4.load_slice(xs, i * 4) }
+    if kind[0] == 2 { p.dct2(mut c, mut s, fct) } else { p.dct3(mut c, mut s, fct) }
+    for i in 0..n { c[i].store_slice(mut xs, i * 4) }
+    w.f64s(xs)
+    w.u64s([(t1 - t0) / reps])
+}

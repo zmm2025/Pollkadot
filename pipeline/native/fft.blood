@@ -1,0 +1,784 @@
+/// Type 2 and 3 discrete cosine transforms, four at a time.
+///
+/// These repeat, operation for operation, what scipy.fft.dct does with norm='ortho' (its FFT
+/// library is ducc0): the same factors, passes, twiddle tables and Bluestein convolution, so
+/// the results carry the same bits. That holds for lengths that are powers of 4 and for prime
+/// lengths from 137 up whose Bluestein size has only the factors 3, 5 and 11, which covers the
+/// pipeline's 1024 x 743 grid. Any other length uses a direct cosine sum, which is accurate
+/// but not bit-identical to scipy.
+namespace native.fft
+
+@derive(Copy)
+pub struct C { r: simd<f64, 4>, i: simd<f64, 4> }
+
+@derive(Copy)
+struct W { r: f64, i: f64 }
+
+@inline(always)
+pub fn splat(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+
+// ---------- twiddle factors ----------
+
+/// The C library's sine and cosine. ducc0 calls the same ones, and they are not always the
+/// nearest f64, so computing them any other way would change a few twiddle factors.
+extern service Libm {
+    fn cos(x: f64) -> f64 = "cos";
+    fn sin(x: f64) -> f64 = "sin";
+}
+
+/// Powers of exp(2 pi i / n), built from two short tables as in ducc0's UnityRoots.
+struct Roots { n: u64, mask: u64, shift: u64, v1: Vec<W>, v2: Vec<W> }
+
+fn cos_sin(x: f64) -> (f64, f64) needs { Libm } { (Libm.cos(x), Libm.sin(x)) }
+
+fn root_exact(x0: u64, n: u64, ang: f64) -> W needs { Libm } {
+    let x: u64 = x0 * 8
+    if x < 4 * n {
+        if x < 2 * n {
+            if x < n {
+                let (c, s) = cos_sin(x.to_f64() * ang)
+                return W { r: c, i: s }
+            }
+            let (c, s) = cos_sin((2 * n - x).to_f64() * ang)
+            return W { r: s, i: c }
+        }
+        x -= 2 * n
+        if x < n {
+            let (c, s) = cos_sin(x.to_f64() * ang)
+            return W { r: -s, i: c }
+        }
+        let (c, s) = cos_sin((2 * n - x).to_f64() * ang)
+        return W { r: -c, i: s }
+    }
+    x = 8 * n - x
+    if x < 2 * n {
+        if x < n {
+            let (c, s) = cos_sin(x.to_f64() * ang)
+            return W { r: c, i: -s }
+        }
+        let (c, s) = cos_sin((2 * n - x).to_f64() * ang)
+        return W { r: s, i: -c }
+    }
+    x -= 2 * n
+    if x < n {
+        let (c, s) = cos_sin(x.to_f64() * ang)
+        return W { r: -s, i: -c }
+    }
+    let (c, s) = cos_sin((2 * n - x).to_f64() * ang)
+    W { r: -c, i: -s }
+}
+
+fn Roots.new(n: u64) -> Roots needs { Libm } {
+    // pi to the 64-bit precision of an x87 long double, which is what ducc0 divides
+    let pi: native.dd.Dd = native.dd.Dd { hi: 3.141592653589793116, lo: 1.2251484549086200104e-16 }
+    let quarter: native.dd.Dd = native.dd.Dd { hi: pi.hi * 0.25, lo: pi.lo * 0.25 }
+    let ang: f64 = native.dd.div(quarter, native.dd.of(n.to_f64())).hi
+    let nval: u64 = (n + 2) / 2
+    let shift: u64 = 1
+    while (1u64 << shift) * (1u64 << shift) < nval { shift += 1 }
+    let mask: u64 = (1u64 << shift) - 1
+    let v1: Vec<W> = [W { r: 1.0, i: 0.0 }]
+    for i in 1..mask + 1 { v1.push(root_exact(i, n, ang)) }
+    let v2: Vec<W> = [W { r: 1.0, i: 0.0 }]
+    for i in 1..(nval + mask) / (mask + 1) { v2.push(root_exact(i * (mask + 1), n, ang)) }
+    Roots { n, mask, shift, v1, v2 }
+}
+
+fn Roots.at(t: Roots, idx: u64) -> W {
+    if 2 * idx <= t.n {
+        let a: W = t.v1[idx & t.mask]
+        let b: W = t.v2[idx >> t.shift]
+        return W { r: a.r * b.r - a.i * b.i, i: a.r * b.i + a.i * b.r }
+    }
+    let k: u64 = t.n - idx
+    let a: W = t.v1[k & t.mask]
+    let b: W = t.v2[k >> t.shift]
+    W { r: a.r * b.r - a.i * b.i, i: -(a.r * b.i + a.i * b.r) }
+}
+
+// ---------- complex passes (Bluestein's inner transform) ----------
+
+/// v * w, or v * conj(w) for a forward transform.
+@inline(always)
+fn cmul(v: C, w: W, fwd: bool) -> C {
+    let wr: simd<f64, 4> = splat(w.r)
+    let wi: simd<f64, 4> = splat(w.i)
+    if fwd { C { r: v.r * wr + v.i * wi, i: v.i * wr - v.r * wi } } else { C { r: v.r * wr - v.i * wi, i: v.r * wi + v.i * wr } }
+}
+
+@inline(always)
+fn cadd(a: C, b: C) -> C { C { r: a.r + b.r, i: a.i + b.i } }
+
+@inline(always)
+fn csub(a: C, b: C) -> C { C { r: a.r - b.r, i: a.i - b.i } }
+
+struct Pass { ip: u64, l1: u64, ido: u64, wa: Vec<W> }
+
+fn Pass.new(l1: u64, ido: u64, ip: u64, roots: Roots) -> Pass {
+    let rfct: u64 = roots.n / (ip * l1 * ido)
+    let wa: Vec<W> = []
+    for i in 1..ido {
+        for j in 1..ip { wa.push(roots.at(rfct * j * l1 * i)) }
+    }
+    Pass { ip, l1, ido, wa }
+}
+
+@inline(always)
+fn pass3(p: Pass, cc: [C], mut ch: [C], fwd: bool) {
+    let l1: u64 = p.l1
+    let ido: u64 = p.ido
+    let wa: [W] = p.wa
+    let sg: f64 = if fwd { -1.0 } else { 1.0 }
+    let twr: simd<f64, 4> = splat(-0.5)
+    let twi: simd<f64, 4> = splat(sg * 0.8660254037844386467637231707529362)
+    for k in 0..l1 {
+        let base: u64 = ido * 3 * k
+        for i in 0..ido {
+            let t0: C = cc[base + i]
+            let a: C = cc[base + i + ido]
+            let b: C = cc[base + i + ido * 2]
+            let t1: C = cadd(a, b)
+            let t2: C = csub(a, b)
+            ch[i + ido * k] = cadd(t0, t1)
+            let ca: C = C { r: t0.r + t1.r * twr, i: t0.i + t1.i * twr }
+            let cb: C = C { r: -t2.i * twi, i: t2.r * twi }
+            let u: C = cadd(ca, cb)
+            let v: C = csub(ca, cb)
+            if i == 0 {
+                ch[ido * (k + l1)] = u
+                ch[ido * (k + l1 * 2)] = v
+            } else {
+                ch[i + ido * (k + l1)] = cmul(u, wa[(i - 1) * 2], fwd)
+                ch[i + ido * (k + l1 * 2)] = cmul(v, wa[(i - 1) * 2 + 1], fwd)
+            }
+        }
+    }
+}
+
+@inline(always)
+fn mix2(t0: C, t1: C, t2: C, ar: f64, br: f64) -> C {
+    let a: simd<f64, 4> = splat(ar)
+    let b: simd<f64, 4> = splat(br)
+    C { r: t0.r + a * t1.r + b * t2.r, i: t0.i + a * t1.i + b * t2.i }
+}
+
+@inline(always)
+fn turn2(t4: C, t3: C, ai: f64, bi: f64) -> C {
+    let a: simd<f64, 4> = splat(ai)
+    let b: simd<f64, 4> = splat(bi)
+    C { r: -(a * t4.i + b * t3.i), i: a * t4.r + b * t3.r }
+}
+
+@inline(always)
+fn pass5(p: Pass, cc: [C], mut ch: [C], fwd: bool) {
+    let l1: u64 = p.l1
+    let ido: u64 = p.ido
+    let wa: [W] = p.wa
+    let sg: f64 = if fwd { -1.0 } else { 1.0 }
+    let w1r: f64 = 0.3090169943749474241022934171828191
+    let w1i: f64 = sg * 0.9510565162951535721164393333793821
+    let w2r: f64 = -0.8090169943749474241022934171828191
+    let w2i: f64 = sg * 0.5877852522924731291687059546390728
+    for k in 0..l1 {
+        let base: u64 = ido * 5 * k
+        for i in 0..ido {
+            let t0: C = cc[base + i]
+            let c1: C = cc[base + i + ido]
+            let c2: C = cc[base + i + ido * 2]
+            let c3: C = cc[base + i + ido * 3]
+            let c4: C = cc[base + i + ido * 4]
+            let t1: C = cadd(c1, c4)
+            let t4: C = csub(c1, c4)
+            let t2: C = cadd(c2, c3)
+            let t3: C = csub(c2, c3)
+            ch[i + ido * k] = cadd(cadd(t0, t1), t2)
+            let ca: C = mix2(t0, t1, t2, w1r, w2r)
+            let cb: C = turn2(t4, t3, w1i, w2i)
+            let da: C = mix2(t0, t1, t2, w2r, w1r)
+            let db: C = turn2(t4, t3, w2i, -w1i)
+            let u1: C = cadd(ca, cb)
+            let u4: C = csub(ca, cb)
+            let u2: C = cadd(da, db)
+            let u3: C = csub(da, db)
+            if i == 0 {
+                ch[ido * (k + l1)] = u1
+                ch[ido * (k + l1 * 2)] = u2
+                ch[ido * (k + l1 * 3)] = u3
+                ch[ido * (k + l1 * 4)] = u4
+            } else {
+                let w: u64 = (i - 1) * 4
+                ch[i + ido * (k + l1)] = cmul(u1, wa[w], fwd)
+                ch[i + ido * (k + l1 * 2)] = cmul(u2, wa[w + 1], fwd)
+                ch[i + ido * (k + l1 * 3)] = cmul(u3, wa[w + 2], fwd)
+                ch[i + ido * (k + l1 * 4)] = cmul(u4, wa[w + 3], fwd)
+            }
+        }
+    }
+}
+
+const R11: [f64; 5] = [0.8412535328311811688618116489193677, 0.4154150130018864255292741492296232, -0.1423148382732851404437926686163697, -0.6548607339452850640569250724662936, -0.9594929736144973898903680570663277]
+const I11: [f64; 5] = [0.5406408174555975821076359543186917, 0.9096319953545183714117153830790285, 0.9898214418809327323760920377767188, 0.7557495743542582837740358439723444, 0.2817325568414296977114179153466169]
+
+@inline(always)
+fn mix5(t1: C, t: [C; 5], x: [f64; 5]) -> C {
+    let r: simd<f64, 4> = t1.r
+    let i: simd<f64, 4> = t1.i
+    for q in 0..5 {
+        let w: simd<f64, 4> = splat(x[q])
+        r = r + t[q].r * w
+        i = i + t[q].i * w
+    }
+    C { r, i }
+}
+
+@inline(always)
+fn turn5(t: [C; 5], y: [f64; 5]) -> C {
+    let a: simd<f64, 4> = splat(y[0]) * t[0].r
+    let b: simd<f64, 4> = splat(y[0]) * t[0].i
+    for q in 1..5 {
+        let w: simd<f64, 4> = splat(y[q])
+        a = a + w * t[q].r
+        b = b + w * t[q].i
+    }
+    C { r: -b, i: a }
+}
+
+@inline(always)
+fn pass11(p: Pass, cc: [C], mut ch: [C], fwd: bool) {
+    let l1: u64 = p.l1
+    let ido: u64 = p.ido
+    let wa: [W] = p.wa
+    let sg: f64 = if fwd { -1.0 } else { 1.0 }
+    let (r1, r2, r3, r4, r5) = (R11[0], R11[1], R11[2], R11[3], R11[4])
+    let (i1, i2, i3, i4, i5) = (sg * I11[0], sg * I11[1], sg * I11[2], sg * I11[3], sg * I11[4])
+    for k in 0..l1 {
+        let base: u64 = ido * 11 * k
+        for i in 0..ido {
+            let t1: C = cc[base + i]
+            let a1: C = cc[base + i + ido]
+            let a2: C = cc[base + i + ido * 2]
+            let a3: C = cc[base + i + ido * 3]
+            let a4: C = cc[base + i + ido * 4]
+            let a5: C = cc[base + i + ido * 5]
+            let a6: C = cc[base + i + ido * 6]
+            let a7: C = cc[base + i + ido * 7]
+            let a8: C = cc[base + i + ido * 8]
+            let a9: C = cc[base + i + ido * 9]
+            let a10: C = cc[base + i + ido * 10]
+            let t: [C; 5] = [cadd(a1, a10), cadd(a2, a9), cadd(a3, a8), cadd(a4, a7), cadd(a5, a6)]
+            let d: [C; 5] = [csub(a1, a10), csub(a2, a9), csub(a3, a8), csub(a4, a7), csub(a5, a6)]
+            ch[i + ido * k] = cadd(cadd(cadd(cadd(cadd(t1, t[0]), t[1]), t[2]), t[3]), t[4])
+            let ca1: C = mix5(t1, t, [r1, r2, r3, r4, r5])
+            let cb1: C = turn5(d, [i1, i2, i3, i4, i5])
+            let ca2: C = mix5(t1, t, [r2, r4, r5, r3, r1])
+            let cb2: C = turn5(d, [i2, i4, -i5, -i3, -i1])
+            let ca3: C = mix5(t1, t, [r3, r5, r2, r1, r4])
+            let cb3: C = turn5(d, [i3, -i5, -i2, i1, i4])
+            let ca4: C = mix5(t1, t, [r4, r3, r1, r5, r2])
+            let cb4: C = turn5(d, [i4, -i3, i1, i5, -i2])
+            let ca5: C = mix5(t1, t, [r5, r1, r4, r2, r3])
+            let cb5: C = turn5(d, [i5, -i1, i4, -i2, i3])
+            let u: [C; 10] = [
+                cadd(ca1, cb1), cadd(ca2, cb2), cadd(ca3, cb3), cadd(ca4, cb4), cadd(ca5, cb5),
+                csub(ca5, cb5), csub(ca4, cb4), csub(ca3, cb3), csub(ca2, cb2), csub(ca1, cb1),
+            ]
+            if i == 0 {
+                for q in 0..10 { ch[ido * (k + l1 * (q + 1))] = u[q] }
+            } else {
+                for q in 0..10 { ch[i + ido * (k + l1 * (q + 1))] = cmul(u[q], wa[(i - 1) * 10 + q], fwd) }
+            }
+        }
+    }
+}
+
+/// Runs every pass, bouncing between a and b. Returns true when the result is in b.
+@inline(always)
+fn cfft_dir(passes: [Pass], mut a: [C], mut b: [C], fwd: bool) -> bool {
+    let in_b: bool = false
+    for p in passes {
+        if in_b {
+            if p.ip == 3 { pass3(p, b, mut a, fwd) } else if p.ip == 5 { pass5(p, b, mut a, fwd) } else { pass11(p, b, mut a, fwd) }
+        } else {
+            if p.ip == 3 { pass3(p, a, mut b, fwd) } else if p.ip == 5 { pass5(p, a, mut b, fwd) } else { pass11(p, a, mut b, fwd) }
+        }
+        in_b = !in_b
+    }
+    in_b
+}
+
+@inline(never)
+fn cfft_fwd(passes: [Pass], mut a: [C], mut b: [C]) -> bool { cfft_dir(passes, mut a, mut b, true) }
+
+@inline(never)
+fn cfft_bwd(passes: [Pass], mut a: [C], mut b: [C]) -> bool { cfft_dir(passes, mut a, mut b, false) }
+
+struct Blue { ip: u64, ip2: u64, passes: Vec<Pass>, bk: Vec<W>, bkf: Vec<W> }
+
+/// The smallest size at least n with only the prime factors 2, 3, 5, 7 and 11.
+fn good_size(n: u64) -> u64 {
+    let m: u64 = n
+    loop {
+        let r: u64 = m
+        for f in [2u64, 3, 5, 7, 11] { while r % f == 0 { r /= f } }
+        if r == 1 { return m }
+        m += 1
+    }
+}
+
+fn Blue.new(ip: u64) -> Option<Blue> needs { Libm } {
+    let ip2: u64 = good_size(ip * 2 - 1)
+    let factors: Vec<u64> = []
+    let r: u64 = ip2
+    for f in [3u64, 5, 11] { while r % f == 0 { factors.push(f); r /= f } }
+    if r != 1 { return .None }
+    let roots: Roots = Roots.new(ip2)
+    let passes: Vec<Pass> = []
+    let l1: u64 = 1
+    for f in factors {
+        passes.push(Pass.new(l1, ip2 / (f * l1), f, roots))
+        l1 *= f
+    }
+    let chirp: Roots = Roots.new(2 * ip)
+    let bk: Vec<W> = [W { r: 1.0, i: 0.0 }]
+    let coeff: u64 = 0
+    for m in 1..ip {
+        coeff += 2 * m - 1
+        if coeff >= 2 * ip { coeff -= 2 * ip }
+        bk.push(chirp.at(coeff))
+    }
+    let zero: C = C { r: splat(0.0), i: splat(0.0) }
+    let a: Vec<C> = Vec.filled<C>(ip2, zero)
+    let b: Vec<C> = Vec.filled<C>(ip2, zero)
+    let xn2: f64 = 1.0 / ip2.to_f64()
+    a[0] = C { r: splat(bk[0].r * xn2), i: splat(bk[0].i * xn2) }
+    for m in 1..ip {
+        let v: C = C { r: splat(bk[m].r * xn2), i: splat(bk[m].i * xn2) }
+        a[m] = v
+        a[ip2 - m] = v
+    }
+    let in_b: bool = cfft_fwd(passes, mut a, mut b)
+    let bkf: Vec<W> = []
+    for i in 0..ip2 / 2 + 1 {
+        let v: C = if in_b { b[i] } else { a[i] }
+        bkf.push(W { r: v.r.lane(0), i: v.i.lane(0) })
+    }
+    .Some(Blue { ip, ip2, passes, bk, bkf })
+}
+
+/// Transforms the first ip elements of a in place. a and b both hold ip2 elements.
+@inline(always)
+fn Blue.run(p: Blue, mut a: [C], mut b: [C], fwd: bool) {
+    let ip2: u64 = p.ip2
+    let bk: [W] = p.bk
+    let bkf: [W] = p.bkf
+    for m in 0..p.ip { a[m] = cmul(a[m], bk[m], fwd) }
+    let zero: C = C { r: a[0].r * splat(0.0), i: a[0].i * splat(0.0) }
+    for m in p.ip..ip2 { a[m] = zero }
+    let in_b: bool = cfft_fwd(p.passes, mut a, mut b)
+    if in_b { convolve(mut b, bkf, ip2, fwd) } else { convolve(mut a, bkf, ip2, fwd) }
+    let back: bool = if in_b { cfft_bwd(p.passes, mut b, mut a) } else { cfft_bwd(p.passes, mut a, mut b) }
+    if in_b == back {
+        for m in 0..p.ip { a[m] = cmul(a[m], bk[m], fwd) }
+    } else {
+        for m in 0..p.ip { a[m] = cmul(b[m], bk[m], fwd) }
+    }
+}
+
+@inline(always)
+fn convolve(mut a: [C], bkf: [W], ip2: u64, fwd: bool) {
+    a[0] = cmul(a[0], bkf[0], !fwd)
+    for m in 1..(ip2 + 1) / 2 {
+        a[m] = cmul(a[m], bkf[m], !fwd)
+        a[ip2 - m] = cmul(a[ip2 - m], bkf[m], !fwd)
+    }
+    if ip2 % 2 == 0 { a[ip2 / 2] = cmul(a[ip2 / 2], bkf[ip2 / 2], !fwd) }
+}
+
+// ---------- real radix-4 passes (power-of-4 lengths) ----------
+
+struct RPass { l1: u64, ido: u64, wa: Vec<W> }
+
+fn RPass.new(l1: u64, ido: u64, roots: Roots) -> RPass {
+    let rfct: u64 = roots.n / (4 * l1 * ido)
+    let wa: Vec<W> = []
+    for i in 1..(ido - 1) / 2 + 1 {
+        for j in 1..4 { wa.push(roots.at(rfct * j * l1 * i)) }
+    }
+    RPass { l1, ido, wa }
+}
+
+/// (a, b) = conj(w) * (e + i f)
+@inline(always)
+fn mulpm(w: W, e: simd<f64, 4>, f: simd<f64, 4>) -> (simd<f64, 4>, simd<f64, 4>) {
+    let c: simd<f64, 4> = splat(w.r)
+    let d: simd<f64, 4> = splat(w.i)
+    (c * e + d * f, c * f - d * e)
+}
+
+@inline(never)
+fn radf4(p: RPass, cc: [simd<f64, 4>], mut ch: [simd<f64, 4>]) {
+    let l1: u64 = p.l1
+    let ido: u64 = p.ido
+    let wa: [W] = p.wa
+    let h: simd<f64, 4> = splat(0.707106781186547524400844362104849)
+    let s: u64 = ido * l1
+    for k in 0..l1 {
+        let at: u64 = ido * k
+        let to: u64 = ido * 4 * k
+        let c0: simd<f64, 4> = cc[at]
+        let c1: simd<f64, 4> = cc[at + s]
+        let c2: simd<f64, 4> = cc[at + s * 2]
+        let c3: simd<f64, 4> = cc[at + s * 3]
+        let tr1: simd<f64, 4> = c3 + c1
+        ch[to + ido * 2] = c3 - c1
+        let tr2: simd<f64, 4> = c0 + c2
+        ch[to + ido * 2 - 1] = c0 - c2
+        ch[to] = tr2 + tr1
+        ch[to + ido * 4 - 1] = tr2 - tr1
+    }
+    if ido % 2 == 0 {
+        for k in 0..l1 {
+            let at: u64 = ido * k + ido - 1
+            let to: u64 = ido * 4 * k
+            let c0: simd<f64, 4> = cc[at]
+            let c1: simd<f64, 4> = cc[at + s]
+            let c2: simd<f64, 4> = cc[at + s * 2]
+            let c3: simd<f64, 4> = cc[at + s * 3]
+            let ti1: simd<f64, 4> = -h * (c1 + c3)
+            let tr1: simd<f64, 4> = h * (c1 - c3)
+            ch[to + ido - 1] = c0 + tr1
+            ch[to + ido * 3 - 1] = c0 - tr1
+            ch[to + ido * 3] = ti1 + c2
+            ch[to + ido] = ti1 - c2
+        }
+    }
+    if ido <= 2 { return }
+    for k in 0..l1 {
+        let at: u64 = ido * k
+        let to: u64 = ido * 4 * k
+        let i: u64 = 2
+        while i < ido {
+            let ic: u64 = ido - i
+            let w: u64 = (i / 2 - 1) * 3
+            let (cr2, ci2) = mulpm(wa[w], cc[at + s + i - 1], cc[at + s + i])
+            let (cr3, ci3) = mulpm(wa[w + 1], cc[at + s * 2 + i - 1], cc[at + s * 2 + i])
+            let (cr4, ci4) = mulpm(wa[w + 2], cc[at + s * 3 + i - 1], cc[at + s * 3 + i])
+            let tr1: simd<f64, 4> = cr4 + cr2
+            let tr4: simd<f64, 4> = cr4 - cr2
+            let ti1: simd<f64, 4> = ci2 + ci4
+            let ti4: simd<f64, 4> = ci2 - ci4
+            let br: simd<f64, 4> = cc[at + i - 1]
+            let bi: simd<f64, 4> = cc[at + i]
+            let tr2: simd<f64, 4> = br + cr3
+            let tr3: simd<f64, 4> = br - cr3
+            let ti2: simd<f64, 4> = bi + ci3
+            let ti3: simd<f64, 4> = bi - ci3
+            ch[to + i - 1] = tr2 + tr1
+            ch[to + ido * 3 + ic - 1] = tr2 - tr1
+            ch[to + i] = ti1 + ti2
+            ch[to + ido * 3 + ic] = ti1 - ti2
+            ch[to + ido * 2 + i - 1] = tr3 + ti4
+            ch[to + ido + ic - 1] = tr3 - ti4
+            ch[to + ido * 2 + i] = tr4 + ti3
+            ch[to + ido + ic] = tr4 - ti3
+            i += 2
+        }
+    }
+}
+
+@inline(never)
+fn radb4(p: RPass, cc: [simd<f64, 4>], mut ch: [simd<f64, 4>]) {
+    let l1: u64 = p.l1
+    let ido: u64 = p.ido
+    let wa: [W] = p.wa
+    let two: simd<f64, 4> = splat(2.0)
+    let q: simd<f64, 4> = splat(1.414213562373095048801688724209698)
+    let s: u64 = ido * l1
+    for k in 0..l1 {
+        let at: u64 = ido * 4 * k
+        let to: u64 = ido * k
+        let a: simd<f64, 4> = cc[at]
+        let b: simd<f64, 4> = cc[at + ido * 4 - 1]
+        let tr2: simd<f64, 4> = a + b
+        let tr1: simd<f64, 4> = a - b
+        let tr3: simd<f64, 4> = two * cc[at + ido * 2 - 1]
+        let tr4: simd<f64, 4> = two * cc[at + ido * 2]
+        ch[to] = tr2 + tr3
+        ch[to + s * 2] = tr2 - tr3
+        ch[to + s * 3] = tr1 + tr4
+        ch[to + s] = tr1 - tr4
+    }
+    if ido % 2 == 0 {
+        for k in 0..l1 {
+            let at: u64 = ido * 4 * k
+            let to: u64 = ido * k + ido - 1
+            let a: simd<f64, 4> = cc[at + ido * 3]
+            let b: simd<f64, 4> = cc[at + ido]
+            let ti1: simd<f64, 4> = a + b
+            let ti2: simd<f64, 4> = a - b
+            let c: simd<f64, 4> = cc[at + ido - 1]
+            let d: simd<f64, 4> = cc[at + ido * 3 - 1]
+            let tr2: simd<f64, 4> = c + d
+            let tr1: simd<f64, 4> = c - d
+            ch[to] = tr2 + tr2
+            ch[to + s] = q * (tr1 - ti1)
+            ch[to + s * 2] = ti2 + ti2
+            ch[to + s * 3] = -q * (tr1 + ti1)
+        }
+    }
+    if ido <= 2 { return }
+    for k in 0..l1 {
+        let at: u64 = ido * 4 * k
+        let to: u64 = ido * k
+        let i: u64 = 2
+        while i < ido {
+            let ic: u64 = ido - i
+            let w: u64 = (i / 2 - 1) * 3
+            let a0: simd<f64, 4> = cc[at + i - 1]
+            let a3: simd<f64, 4> = cc[at + ido * 3 + ic - 1]
+            let tr2: simd<f64, 4> = a0 + a3
+            let tr1: simd<f64, 4> = a0 - a3
+            let b0: simd<f64, 4> = cc[at + i]
+            let b3: simd<f64, 4> = cc[at + ido * 3 + ic]
+            let ti1: simd<f64, 4> = b0 + b3
+            let ti2: simd<f64, 4> = b0 - b3
+            let c2: simd<f64, 4> = cc[at + ido * 2 + i]
+            let c1: simd<f64, 4> = cc[at + ido + ic]
+            let tr4: simd<f64, 4> = c2 + c1
+            let ti3: simd<f64, 4> = c2 - c1
+            let d2: simd<f64, 4> = cc[at + ido * 2 + i - 1]
+            let d1: simd<f64, 4> = cc[at + ido + ic - 1]
+            let tr3: simd<f64, 4> = d2 + d1
+            let ti4: simd<f64, 4> = d2 - d1
+            ch[to + i - 1] = tr2 + tr3
+            let cr3: simd<f64, 4> = tr2 - tr3
+            ch[to + i] = ti2 + ti3
+            let ci3: simd<f64, 4> = ti2 - ti3
+            let cr4: simd<f64, 4> = tr1 + tr4
+            let cr2: simd<f64, 4> = tr1 - tr4
+            let ci2: simd<f64, 4> = ti1 + ti4
+            let ci4: simd<f64, 4> = ti1 - ti4
+            let (x2, y2) = mulpm(wa[w], ci2, cr2)
+            let (x3, y3) = mulpm(wa[w + 1], ci3, cr3)
+            let (x4, y4) = mulpm(wa[w + 2], ci4, cr4)
+            ch[to + s + i] = x2
+            ch[to + s + i - 1] = y2
+            ch[to + s * 2 + i] = x3
+            ch[to + s * 2 + i - 1] = y3
+            ch[to + s * 3 + i] = x4
+            ch[to + s * 3 + i - 1] = y4
+            i += 2
+        }
+    }
+}
+
+// ---------- the cosine transforms ----------
+
+enum Kind {
+    Radix4 { passes: Vec<RPass> }
+    Bluestein { plan: Blue }
+    Direct { cos: Vec<f64> }
+}
+
+pub struct Plan { n: u64, kind: Kind, twiddle: Vec<f64> }
+
+/// Buffers one worker needs to run a plan.
+pub struct Scratch { v: Vec<simd<f64, 4>>, a: Vec<C>, b: Vec<C> }
+
+fn is_prime(n: u64) -> bool {
+    let d: u64 = 2
+    while d * d <= n {
+        if n % d == 0 { return false }
+        d += 1
+    }
+    n > 1
+}
+
+fn pick_kind(n: u64) -> Kind needs { Libm } {
+    let r: u64 = n
+    while r % 4 == 0 { r /= 4 }
+    if r == 1 && n >= 16 && n <= 10000 {
+        let roots: Roots = Roots.new(n)
+        let passes: Vec<RPass> = []
+        let l1: u64 = 1
+        while l1 < n {
+            passes.push(RPass.new(l1, n / (4 * l1), roots))
+            l1 *= 4
+        }
+        return .Radix4(move passes)
+    }
+    if n >= 135 && is_prime(n) {
+        let plan: Option<Blue> = Blue.new(n)
+        if move plan is .Some(p) { return .Bluestein(move p) }
+    }
+    // cos(pi j / (2 n)) for one full period
+    let roots: Roots = Roots.new(4 * n)
+    let cos: Vec<f64> = []
+    for j in 0..4 * n { cos.push(roots.at(j).r) }
+    .Direct(move cos)
+}
+
+pub fn Plan.new(n: u64) -> Plan needs { Libm } {
+    let tw: Roots = Roots.new(4 * n)
+    let twiddle: Vec<f64> = []
+    for i in 0..n { twiddle.push(tw.at(i + 1).r) }
+    Plan { n, kind: pick_kind(n), twiddle }
+}
+
+/// Whether this length reproduces scipy's bits.
+pub fn Plan.exact(p: Plan) -> bool { !(p.kind is .Direct(_)) }
+
+pub fn Plan.scratch(p: Plan) -> Scratch {
+    let zero: C = C { r: splat(0.0), i: splat(0.0) }
+    let m: u64 = if p.kind is .Bluestein(b) { b.ip2 } else { 0 }
+    Scratch { v: Vec.filled<simd<f64, 4>>(p.n, splat(0.0)), a: Vec.filled<C>(m, zero), b: Vec.filled<C>(m, zero) }
+}
+
+/// The unscaled backward real transform (halfcomplex to real) of c, in place.
+@inline(always)
+fn real_bwd(p: Plan, mut c: [simd<f64, 4>], mut s: Scratch, fct: f64) {
+    let n: u64 = p.n
+    let f: simd<f64, 4> = splat(fct)
+    match p.kind {
+        .Radix4(passes) => {
+            let swapped: bool = false
+            for q in passes {
+                if swapped { radb4(q, s.v, mut c) } else { radb4(q, c, mut s.v) }
+                swapped = !swapped
+            }
+            if swapped { for i in 0..n { c[i] = s.v[i] * f } } else { for i in 0..n { c[i] = c[i] * f } }
+        }
+        .Bluestein(b) => {
+            s.a[0] = C { r: c[0], i: splat(0.0) }
+            for m in 1..n / 2 + 1 {
+                let re: simd<f64, 4> = c[2 * m - 1]
+                let im: simd<f64, 4> = c[2 * m]
+                s.a[m] = C { r: re, i: im }
+                s.a[n - m] = C { r: re, i: -im }
+            }
+            b.run(mut s.a, mut s.b, false)
+            for m in 0..n { c[m] = s.a[m].r * f }
+        }
+        .Direct(_) => {}
+    }
+}
+
+@inline(always)
+fn real_fwd(p: Plan, mut c: [simd<f64, 4>], mut s: Scratch, fct: f64) {
+    let n: u64 = p.n
+    let f: simd<f64, 4> = splat(fct)
+    match p.kind {
+        .Radix4(passes) => {
+            let swapped: bool = false
+            let k: u64 = passes.len()
+            while k > 0 {
+                k -= 1
+                if swapped { radf4(passes[k], s.v, mut c) } else { radf4(passes[k], c, mut s.v) }
+                swapped = !swapped
+            }
+            if swapped { for i in 0..n { c[i] = s.v[i] * f } } else { for i in 0..n { c[i] = c[i] * f } }
+        }
+        .Bluestein(b) => {
+            for m in 0..n { s.a[m] = C { r: c[m], i: splat(0.0) } }
+            b.run(mut s.a, mut s.b, true)
+            c[0] = s.a[0].r * f
+            for m in 1..n / 2 + 1 {
+                c[2 * m - 1] = s.a[m].r * f
+                c[2 * m] = s.a[m].i * f
+            }
+        }
+        .Direct(_) => {}
+    }
+}
+
+/// Orthonormal DCT-II of four interleaved sequences, times fct (scipy's 1/sqrt(4 LX LY) or 1).
+pub fn Plan.dct2(p: Plan, mut c: [simd<f64, 4>], mut s: Scratch, fct: f64) {
+    let n: u64 = p.n
+    let r2: f64 = 1.414213562373095048801688724209698
+    if p.kind is .Direct(cos) { direct2(cos, n, mut c, mut s.v, fct); return }
+    let tw: [f64] = p.twiddle
+    let two: simd<f64, 4> = splat(2.0)
+    let half: simd<f64, 4> = splat(0.5)
+    c[0] = c[0] * two
+    if n % 2 == 0 { c[n - 1] = c[n - 1] * two }
+    let k: u64 = 1
+    while k < n - 1 {
+        let t: simd<f64, 4> = c[k + 1]
+        c[k + 1] = t - c[k]
+        c[k] = t + c[k]
+        k += 2
+    }
+    real_bwd(p, mut c, mut s, fct)
+    let ns2: u64 = (n + 1) / 2
+    for j in 1..ns2 {
+        let kc: u64 = n - j
+        let a: simd<f64, 4> = splat(tw[j - 1])
+        let b: simd<f64, 4> = splat(tw[kc - 1])
+        let x: simd<f64, 4> = c[j]
+        let y: simd<f64, 4> = c[kc]
+        let t1: simd<f64, 4> = a * y + b * x
+        let t2: simd<f64, 4> = a * x - b * y
+        c[j] = half * (t1 + t2)
+        c[kc] = half * (t1 - t2)
+    }
+    if n % 2 == 0 { c[ns2] = c[ns2] * splat(tw[ns2 - 1]) }
+    c[0] = c[0] * splat(r2 * 0.5)
+}
+
+/// Orthonormal DCT-III, the inverse of dct2, times fct.
+pub fn Plan.dct3(p: Plan, mut c: [simd<f64, 4>], mut s: Scratch, fct: f64) {
+    let n: u64 = p.n
+    let r2: f64 = 1.414213562373095048801688724209698
+    if p.kind is .Direct(cos) { direct3(cos, n, mut c, mut s.v, fct); return }
+    let tw: [f64] = p.twiddle
+    c[0] = c[0] * splat(r2)
+    let ns2: u64 = (n + 1) / 2
+    for j in 1..ns2 {
+        let kc: u64 = n - j
+        let t1: simd<f64, 4> = c[j] + c[kc]
+        let t2: simd<f64, 4> = c[j] - c[kc]
+        let a: simd<f64, 4> = splat(tw[j - 1])
+        let b: simd<f64, 4> = splat(tw[kc - 1])
+        c[j] = a * t2 + b * t1
+        c[kc] = a * t1 - b * t2
+    }
+    if n % 2 == 0 { c[ns2] = c[ns2] * splat(2.0 * tw[ns2 - 1]) }
+    real_fwd(p, mut c, mut s, fct)
+    let k: u64 = 1
+    while k < n - 1 {
+        let t: simd<f64, 4> = c[k]
+        c[k] = t - c[k + 1]
+        c[k + 1] = t + c[k + 1]
+        k += 2
+    }
+}
+
+// fct carries scipy's unnormalised factor of 2 per axis, so the direct sums use it the same way.
+fn direct2(cos: [f64], n: u64, mut c: [simd<f64, 4>], mut v: [simd<f64, 4>], fct: f64) {
+    for k in 0..n {
+        let acc: simd<f64, 4> = splat(0.0)
+        let j: u64 = k
+        for i in 0..n {
+            acc = acc + c[i] * splat(cos[j])
+            j += 2 * k
+            if j >= 4 * n { j -= 4 * n }
+        }
+        v[k] = acc * splat(2.0 * fct)
+    }
+    v[0] = v[0] * splat(0.5f64.sqrt())
+    for k in 0..n { c[k] = v[k] }
+}
+
+fn direct3(cos: [f64], n: u64, mut c: [simd<f64, 4>], mut v: [simd<f64, 4>], fct: f64) {
+    for i in 0..n {
+        let acc: simd<f64, 4> = c[0] * splat(0.5f64.sqrt())
+        let j: u64 = 0
+        for k in 1..n {
+            j += 2 * i + 1
+            while j >= 4 * n { j -= 4 * n }
+            acc = acc + c[k] * splat(cos[j])
+        }
+        v[i] = acc * splat(2.0 * fct)
+    }
+    for i in 0..n { c[i] = v[i] }
+}
