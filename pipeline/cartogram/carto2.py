@@ -14,16 +14,14 @@ Modes
 Options
   --init file.npz  start from another cartogram's vertex positions (warm start)
 usage: carto2.py topo.pkl weights.csv out.npz --mode free|anchored [--init X.npz] [--iters N] [--grid G]
+
+When the compiled solver is built (pipeline/native), it does the work and this file only reads
+the inputs and saves the result. POLLKADOT_NATIVE=0 runs the Python below, which is the reference.
 """
 import pickle, sys, time, csv, argparse, os
 import numpy as np
-from scipy.fft import dctn, idctn
-from scipy.ndimage import map_coordinates, gaussian_filter, distance_transform_edt
-from scipy.sparse import coo_matrix, csr_matrix
-from scipy.sparse.linalg import spsolve, cg
-from scipy.sparse import diags
-from scipy.sparse.csgraph import connected_components
-from PIL import Image, ImageDraw
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import native
 
 ap = argparse.ArgumentParser()
 ap.add_argument('topo'); ap.add_argument('weights'); ap.add_argument('out')
@@ -40,6 +38,43 @@ miss = [i for i in ids if i not in wt]
 if miss: print('WARNING no weight for', len(miss), miss[:8])
 state_of = np.array([int(s) for s in T['state']])
 ust = np.unique(state_of); sidx = np.searchsorted(ust, state_of)   # 0..50
+
+def sigma_for(it, start): return max(0.5, start*0.5**it)
+
+def solve_native():
+    """Runs the compiled solver and saves its result. False means Python has to do it."""
+    if native.program() is None: return False
+    t0 = time.time(); staged = A_.mode == 'anchored' and not A_.init; start = None
+    init = np.load(A_.init)['xy'].astype(np.float64) if A_.init else None
+    if staged:
+        s1file = A_.out.replace('.npz', '_s1.npy'); s1 = A_.s1iters
+        if os.path.exists(s1file):
+            z = np.load(s1file, allow_pickle=True).item(); start = (z['g'], z['offs'], z['flag']); s1 = 0
+        stages = [s1, A_.iters, A_.s3iters]; tags = ['S1', 'S2', 'S3']
+        sig = [[sigma_for(i, 4.0) for i in range(s1)], [sigma_for(i, 2.0) for i in range(A_.iters)], [0.5]*A_.s3iters]
+    else: stages = [0, A_.iters, 0]; tags = ['', 'F', '']; sig = [[], [sigma_for(i, 1.0 if A_.init else 4.0) for i in range(A_.iters)], []]
+    r = native.cartogram(T, P_true, sidx, sum(sig, []), stages, grid=A_.grid, anchored=staged,
+                         keep_best=A_.keep_best and not staged, taper=TAPER, init=init, start=start)
+    if r is None: return False
+    k = 0
+    for tag, sg in zip(tags, sig):
+        for i, x in enumerate(sg):
+            print(f'{tag} {i+1}: sigma {x:.2f} steps {r["steps"][k]} weighted|err| {r["hist"][k][0]:.4f} median {r["hist"][k][1]:.4f} ({r["secs"][k]:.1f}s)', flush=True); k += 1
+    if staged and s1: np.save(s1file, dict(g=r['s1_xy'], offs=r['s1_offs'], flag=r['s1_flag'].astype(np.int8)))
+    if A_.keep_best and not staged: print(f'keeping best iterate: weighted|err| {r["final"][0]:.4f}')
+    np.savez_compressed(A_.out, xy=r['xy'], err=r['err'], hist=r['hist'])
+    if not os.path.exists('data/cartograms/base.npz'): np.savez_compressed('data/cartograms/base.npz', base_xy=r['base_xy'], base_offs=r['base_offs'])
+    print('final', *r['final'][1:].tolist()); return True
+
+if solve_native(): sys.exit()
+
+from scipy.fft import dctn, idctn
+from scipy.ndimage import map_coordinates, gaussian_filter, distance_transform_edt
+from scipy.sparse import coo_matrix, csr_matrix
+from scipy.sparse.linalg import spsolve, cg
+from scipy.sparse import diags
+from scipy.sparse.csgraph import connected_components
+from PIL import Image, ImageDraw
 
 arcs = [a.astype(np.float64) for a in T['arcs']]
 offs = None
@@ -207,8 +242,6 @@ g = redensify(to_grid(START), 0.5)
 def log(tag, it, P, A, sig, steps):
     e, wm, med = errors(A, P); hist.append((wm, med))
     print(f'{tag} {it}: sigma {sig:.2f} steps {steps} weighted|err| {wm:.4f} median {med:.4f} ({time.time()-t0:.0f}s)', flush=True)
-
-def sigma_for(it, start): return max(0.5, start*0.5**it)
 
 if A_.mode == 'anchored' and not A_.init:
     # stage 1: state-level densities (county keeps its state's density)

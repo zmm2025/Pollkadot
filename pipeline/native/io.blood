@@ -107,6 +107,9 @@ pub fn Writer.u8s(mut w: Writer, xs: [u8]) {
     w.pad()
 }
 
+/// Adds every block of another writer.
+pub fn Writer.append(mut w: Writer, more: Writer) { w.out.push_bytes(more.out.view_of()) }
+
 pub fn Writer.save(move w: Writer, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.write(path, w.out.into_vec())?
 }

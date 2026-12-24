@@ -1,0 +1,173 @@
+/// Arcs, counties and their areas.
+///
+/// The arcs are split into parts that threads work on independently. Each part keeps three
+/// copies of its points, so a step can read one and write another while the best result so far
+/// stays untouched in the third.
+namespace native.geom
+
+@derive(Copy)
+pub struct Pt { x: f64, y: f64 }
+
+/// Points of consecutive arcs. Arc k of the part is pts[offs[k]..offs[k + 1]]. keep is 1 for a
+/// permanent vertex and 0 for one that densifying added.
+pub struct Arcs { pts: Vec<Pt>, keep: Vec<u8>, offs: Vec<u64> }
+
+pub struct Part { first: u64, count: u64, copies: Vec<Arcs>, moved: Vec<Pt>, steps: u64 }
+
+pub fn Arcs.new() -> Arcs { Arcs { pts: [], keep: [], offs: [0] } }
+
+pub fn Arcs.clear(mut a: Arcs) {
+    a.pts.clear()
+    a.keep.clear()
+    a.offs.clear()
+    a.offs.push(0)
+}
+
+/// Appends an arc whose segments are cut into pieces of at most maxlen.
+///
+/// The end of a cut segment is computed like the points inside it, so it can differ from the
+/// original vertex in the last bit. An arc with nothing to cut is copied as it is.
+pub fn Arcs.push_dense(mut a: Arcs, pts: [Pt], keep: [u8], maxlen: f64) {
+    let n: u64 = pts.len()
+    if n > 0 {
+        a.pts.push(pts[0])
+        a.keep.push(keep[0])
+    }
+    for j in 1..n {
+        let p: Pt = pts[j - 1]
+        let q: Pt = pts[j]
+        let dx: f64 = q.x - p.x
+        let dy: f64 = q.y - p.y
+        let r: f64 = (dx * dx + dy * dy).sqrt() / maxlen
+        if r > 1.0 {
+            let cuts: f64 = r.ceil()
+            let m: u64 = cuts.to_u64()
+            for k in 1..m + 1 {
+                let f: f64 = k.to_f64() / cuts
+                a.pts.push(Pt { x: p.x + f * dx, y: p.y + f * dy })
+                a.keep.push(if k == m { keep[j] } else { 0 })
+            }
+        } else {
+            a.pts.push(q)
+            a.keep.push(keep[j])
+        }
+    }
+    a.offs.push(a.pts.len())
+}
+
+/// Which arcs make up each county. Ring r of the map is refs[ref_offs[r]..ref_offs[r + 1]],
+/// each 2 * arc, plus 1 when the arc runs backwards. County c has rings ring_offs[c]..ring_offs[c + 1].
+pub struct Topo { ring_offs: Vec<u64>, ref_offs: Vec<u64>, refs: Vec<u64>, part_of: Vec<u64> }
+
+pub fn Topo.counties(t: Topo) -> u64 { t.ring_offs.len() - 1 }
+
+/// Groups the arcs into parts of about `target` points.
+pub fn make_parts(offs: [u64], target: u64, mut part_of: Vec<u64>) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    let n: u64 = offs.len() - 1
+    let first: u64 = 0
+    for k in 0..n {
+        part_of.push(parts.len())
+        if offs[k + 1] - offs[first] >= target || k + 1 == n {
+            parts.push(Part { first, count: k + 1 - first, copies: [Arcs.new(), Arcs.new(), Arcs.new()], moved: [], steps: 0 })
+            first = k + 1
+        }
+    }
+    parts
+}
+
+/// Appends ring r's points to xs and ys, closed (the last point repeats the first).
+pub fn push_ring(t: Topo, parts: [Part], cur: u64, r: u64, mut xs: Vec<f64>, mut ys: Vec<f64>) {
+    let start: u64 = t.ref_offs[r]
+    for k in start..t.ref_offs[r + 1] {
+        let a: u64 = t.refs[k] >> 1
+        let p: view Part = parts[t.part_of[a]]
+        let c: view Arcs = p.copies[cur]
+        let lo: u64 = c.offs[a - p.first]
+        let hi: u64 = c.offs[a - p.first + 1]
+        let skip: u64 = if k == start { 0 } else { 1 }
+        if t.refs[k] & 1 == 0 {
+            let s: [Pt] = c.pts[lo + skip..hi]
+            for q in s { xs.push(q.x); ys.push(q.y) }
+        } else {
+            let s: [Pt] = c.pts[lo..hi - skip]
+            let i: u64 = s.len()
+            while i > 0 {
+                i -= 1
+                xs.push(s[i].x)
+                ys.push(s[i].y)
+            }
+        }
+    }
+}
+
+// ---------- sums in numpy's order ----------
+
+/// np.sum of a contiguous array: eight running sums per block of up to 128, blocks added pairwise.
+pub fn sum(a: [f64]) -> f64 {
+    let n: u64 = a.len()
+    if n < 8 {
+        let s: f64 = 0.0
+        for x in a { s += x }
+        return s
+    }
+    if n > 128 {
+        let half: u64 = n / 2
+        half -= half % 8
+        return sum(a[0..half]) + sum(a[half..n])
+    }
+    let r: simd<f64, 4> = std.simd.f64x4.load_slice(a, 0)
+    let q: simd<f64, 4> = std.simd.f64x4.load_slice(a, 4)
+    let i: u64 = 8
+    while i + 8 <= n {
+        r = r + std.simd.f64x4.load_slice(a, i)
+        q = q + std.simd.f64x4.load_slice(a, i + 4)
+        i += 8
+    }
+    let v: [f64; 4] = std.simd.f64x4.to_array(r)
+    let w: [f64; 4] = std.simd.f64x4.to_array(q)
+    let s: f64 = ((v[0] + v[1]) + (v[2] + v[3])) + ((w[0] + w[1]) + (w[2] + w[3]))
+    while i < n { s += a[i]; i += 1 }
+    s
+}
+
+/// Shoelace area of the closed ring xs, ys. tmp is scratch.
+pub fn ring_area(xs: [f64], ys: [f64], mut tmp: Vec<f64>) -> f64 {
+    let m: u64 = xs.len() - 1
+    tmp.clear()
+    for i in 0..m { tmp.push(xs[i] * ys[i + 1] - xs[i + 1] * ys[i]) }
+    0.5 * sum(tmp)
+}
+
+pub fn sign(x: f64) -> f64 { if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 } }
+
+/// The orientation of a county's outline: the sign of its largest ring.
+pub fn main_sign(areas: [f64]) -> f64 {
+    let best: f64 = -1.0
+    let s: f64 = 0.0
+    for a in areas {
+        if a.abs() > best { best = a.abs(); s = sign(a) }
+    }
+    s
+}
+
+/// Weighted mean and median of |area / target - 1|, as the solver logs them.
+pub struct Errors { e: Vec<f64>, weighted: f64, median: f64 }
+
+pub fn errors(area: [f64], p: [f64]) -> Errors {
+    let ps: f64 = sum(p)
+    let total: f64 = sum(area)
+    let n: u64 = p.len()
+    let e: Vec<f64> = Vec.with_capacity<f64>(n)
+    let mag: Vec<f64> = Vec.with_capacity<f64>(n)
+    let w: Vec<f64> = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let x: f64 = area[i] / (p[i] / ps * total) - 1.0
+        e.push(x)
+        mag.push(x.abs())
+        w.push(p[i] / ps * x.abs())
+    }
+    std.slice.sort_f64(mut mag)
+    let median: f64 = if n % 2 == 1 { mag[n / 2] } else { (mag[n / 2 - 1] + mag[n / 2]) / 2.0 }
+    Errors { e: move e, weighted: sum(w), median }
+}

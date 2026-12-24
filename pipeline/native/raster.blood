@@ -1,0 +1,324 @@
+/// Turns county outlines into a density grid.
+///
+/// The original draws every county into a 4x supersampled image with Pillow, largest first, and
+/// averages the densities of the 16 samples in each cell. This does the same with Pillow's own
+/// rules for which samples a polygon covers, including how it joins corners, but first turns
+/// outlines into runs of samples (counties in parallel) and then paints bands of the image that
+/// each fit in cache (bands in parallel).
+namespace native.raster
+
+pub const SS: u64 = 4
+/// Grid rows per band.
+pub const BAND: u64 = 8
+
+@derive(Copy)
+pub struct Span { a: u16, b: u16 }
+
+/// The runs of one ring: sample row y0 + k is spans[starts[at + k]..starts[at + k + 1]].
+@derive(Copy)
+pub struct Ring { y0: u64, y1: u64, at: u64 }
+
+/// Areas and runs of a chunk of consecutive counties.
+pub struct Shapes {
+    first: u64
+    count: u64
+    area: Vec<f64>
+    y0: Vec<u64>
+    y1: Vec<u64>
+    ring_offs: Vec<u64>
+    rings: Vec<Ring>
+    starts: Vec<u32>
+    spans: Vec<Span>
+    xs: Vec<f64>
+    ys: Vec<f64>
+    tmp: Vec<f64>
+    fill: Fill
+}
+
+pub struct Fill { x: Vec<i32>, y: Vec<i32>, slot: Vec<u32>, edges: Vec<u32>, hits: Vec<f32> }
+
+pub fn make_shapes(n: u64, chunk: u64) -> Vec<Shapes> {
+    let out: Vec<Shapes> = []
+    let at: u64 = 0
+    while at < n {
+        let count: u64 = std.num.min(chunk, n - at)
+        out.push(Shapes {
+            first: at, count, area: [], y0: [], y1: [], ring_offs: [], rings: [], starts: [], spans: [],
+            xs: [], ys: [], tmp: [], fill: Fill { x: [], y: [], slot: [], edges: [], hits: [] },
+        })
+        at += count
+    }
+    out
+}
+
+/// Computes the area of every county in the chunk, and its runs when draw is set.
+pub fn Shapes.trace(mut s: Shapes, t: native.geom.Topo, parts: [native.geom.Part], cur: u64, draw: bool) {
+    s.area.clear()
+    s.y0.clear()
+    s.y1.clear()
+    s.rings.clear()
+    s.starts.clear()
+    s.spans.clear()
+    s.ring_offs.clear()
+    s.ring_offs.push(0)
+    let areas: Vec<f64> = []
+    let ends: Vec<u64> = []
+    for c in s.first..s.first + s.count {
+        s.xs.clear()
+        s.ys.clear()
+        areas.clear()
+        ends.clear()
+        ends.push(0)
+        let total: f64 = 0.0
+        for r in t.ring_offs[c]..t.ring_offs[c + 1] {
+            let from: u64 = s.xs.len()
+            native.geom.push_ring(t, parts, cur, r, mut s.xs, mut s.ys)
+            let to: u64 = s.xs.len()
+            let a: f64 = native.geom.ring_area(s.xs[from..to], s.ys[from..to], mut s.tmp)
+            areas.push(a)
+            ends.push(to)
+            total += a
+        }
+        let sg: f64 = native.geom.main_sign(areas)
+        s.area.push(sg * total)
+        let lo: u64 = 0xffff_ffff
+        let hi: u64 = 0
+        if draw {
+            for r in 0..areas.len() {
+                let from: u64 = ends[r]
+                let to: u64 = ends[r + 1]
+                if native.geom.sign(areas[r]) != sg || to - from < 3 { continue }
+                let ring: Ring = fill_ring(s.xs[from..to], s.ys[from..to], mut s.fill, mut s.starts, mut s.spans)
+                s.rings.push(ring)
+                lo = std.num.min(lo, ring.y0)
+                hi = std.num.max(hi, ring.y1)
+            }
+        }
+        s.y0.push(lo)
+        s.y1.push(hi)
+        s.ring_offs.push(s.rings.len())
+    }
+}
+
+/// Nearest whole number, halves away from zero.
+@inline(always)
+fn round(x: f32) -> f32 {
+    let t: f32 = x.to_i32().to_f32()
+    let d: f32 = x - t
+    if d >= 0.5 { t + 1.0 } else if d <= -0.5 { t - 1.0 } else { t }
+}
+
+/// Pillow's ROUND_UP and ROUND_DOWN.
+@inline(always)
+fn round_up(x: f32) -> i32 { if x >= 0.0 { (x + 0.5).floor().to_i32() } else { -(x.abs() + 0.5).floor().to_i32() } }
+
+@inline(always)
+fn round_down(x: f32) -> i32 { if x >= 0.0 { (x - 0.5).ceil().to_i32() } else { -(x.abs() - 0.5).ceil().to_i32() } }
+
+/// Where the line through (x0, y0) with slope dx crosses row y.
+@inline(always)
+fn cross(y: i32, x0: i32, y0: i32, dx: f32) -> f32 { (y - y0).to_f32() * dx + x0.to_f32() }
+
+@inline(always)
+fn push_span(mut spans: Vec<Span>, a: i32, b: i32) {
+    if a <= b && b >= 0 { spans.push(Span { a: std.num.max(a, 0).to_u16(), b: b.to_u16() }) }
+}
+
+/// Pillow's polygon_generic for one closed ring, given in grid cells.
+fn fill_ring(xs: [f64], ys: [f64], mut f: Fill, mut starts: Vec<u32>, mut spans: Vec<Span>) -> Ring {
+    let n: u64 = xs.len()
+    f.x.clear()
+    f.y.clear()
+    for v in xs { f.x.push((v * 4.0 - 0.5).to_i32()) }
+    for v in ys { f.y.push((v * 4.0 - 0.5).to_i32()) }
+    let x0: i32 = f.x[0]
+    let y0: i32 = f.y[0]
+    if f.x[n - 1] != x0 || f.y[n - 1] != y0 { f.x.push(x0); f.y.push(y0) }
+    let x: [i32] = f.x
+    let y: [i32] = f.y
+    let m: u64 = x.len() - 1
+    let lo: i32 = y[0]
+    let hi: i32 = y[0]
+    for v in y { lo = std.num.min(lo, v); hi = std.num.max(hi, v) }
+    let rows: u64 = (hi - lo).to_u64() + 1
+
+    // List the edges that touch each row, in outline order.
+    f.slot.clear()
+    for _ in 0..rows + 2 { f.slot.push(0) }
+    for e in 0..m {
+        let a: u64 = (std.num.min(y[e], y[e + 1]) - lo).to_u64()
+        let b: u64 = (std.num.max(y[e], y[e + 1]) - lo).to_u64()
+        for r in a..b + 1 { f.slot[r + 2] += 1 }
+    }
+    for r in 2..rows + 2 { f.slot[r] += f.slot[r - 1] }
+    let total: u64 = f.slot[rows + 1].to_u64()
+    if f.edges.len() < total { f.edges = Vec.filled<u32>(total * 2, 0) }
+    for e in 0..m {
+        let a: u64 = (std.num.min(y[e], y[e + 1]) - lo).to_u64()
+        let b: u64 = (std.num.max(y[e], y[e + 1]) - lo).to_u64()
+        for r in a..b + 1 {
+            let k: u32 = f.slot[r + 1]
+            f.edges[k.to_u64()] = e.to_u32()
+            f.slot[r + 1] = k + 1
+        }
+    }
+
+    let at: u64 = starts.len()
+    starts.push(spans.len().to_u32())
+    for r in 0..rows {
+        let yy: i32 = lo + r.to_i32()
+        let es: [u32] = f.edges[f.slot[r].to_u64()..f.slot[r + 1].to_u64()]
+        f.hits.clear()
+        for k in 0..es.len() {
+            let e: u64 = es[k].to_u64()
+            let (ax, ay, bx, by) = (x[e], y[e], x[e + 1], y[e + 1])
+            if ay == by { push_span(mut spans, std.num.min(ax, bx), std.num.max(ax, bx)); continue }
+            let dx: f32 = (bx - ax).to_f32() / (by - ay).to_f32()
+            let hit: f32 = cross(yy, ax, ay, dx)
+            let top: i32 = std.num.min(ay, by)
+            let bottom: i32 = std.num.max(ay, by)
+            if yy == bottom && yy < hi {
+                f.hits.push(hit)
+            } else if (yy == top || yy == bottom) && dx != 0.0 {
+                hit = join_corner(x, y, es[0..k], yy, hit, ax, ay, dx, yy == bottom)
+            }
+            f.hits.push(hit)
+        }
+        sort_few(mut f.hits)
+        let i: u64 = 1
+        while i < f.hits.len() {
+            push_span(mut spans, round_up(f.hits[i - 1]), round_down(f.hits[i]))
+            i += 2
+        }
+        starts.push(spans.len().to_u32())
+    }
+    Ring { y0: lo.to_u64(), y1: hi.to_u64(), at }
+}
+
+/// Where two edges meet in a corner on this row and both head the same way, Pillow moves the
+/// crossing next to where the nearer edge is on the neighbouring row.
+fn join_corner(x: [i32], y: [i32], before: [u32], yy: i32, hit: f32, ax: i32, ay: i32, dx: f32, last: bool) -> f32 {
+    for k in before {
+        let e: u64 = k.to_u64()
+        let (ox, oy, px, py) = (x[e], y[e], x[e + 1], y[e + 1])
+        if (yy != oy && yy != py) || oy == py || ox == px { continue }
+        let odx: f32 = (px - ox).to_f32() / (py - oy).to_f32()
+        if round(hit) != round(cross(yy, ox, oy, odx)) { continue }
+        let next: i32 = if last { yy - 1 } else { yy + 1 }
+        if next < std.num.min(oy, py) || next > std.num.max(oy, py) { continue }
+        let a: f32 = cross(next, ax, ay, dx)
+        let b: f32 = cross(next, ox, oy, odx)
+        if hit > a + 1.0 && hit > b + 1.0 { return round(if a > b { a } else { b }) + 1.0 }
+        if hit < a - 1.0 && hit < b - 1.0 { return round(if a < b { a } else { b }) - 1.0 }
+        return hit
+    }
+    hit
+}
+
+@inline(always)
+fn sort_few(mut v: Vec<f32>) {
+    for i in 1..v.len() {
+        let t: f32 = v[i]
+        let j: u64 = i
+        while j > 0 && v[j - 1] > t { v[j] = v[j - 1]; j -= 1 }
+        v[j] = t
+    }
+}
+
+/// A band of the sample image and the grid rows it covers.
+pub struct Band { label: Vec<u16>, d: Vec<f64>, state: Vec<u8>, seen: Vec<u8> }
+
+pub fn make_bands(lx: u64, ly: u64, counties: u64) -> Vec<Band> {
+    let out: Vec<Band> = []
+    let at: u64 = 0
+    while at < ly {
+        let rows: u64 = std.num.min(BAND, ly - at)
+        out.push(Band {
+            label: Vec.filled<u16>(rows * SS * lx * SS, 0), d: Vec.filled<f64>(rows * lx, 0.0),
+            state: Vec.filled<u8>(rows * lx, 0), seen: Vec.filled<u8>(counties + 1, 0),
+        })
+        at += rows
+    }
+    out
+}
+
+/// Paints the counties in the given order into the band, then averages each cell.
+///
+/// dens[l] is the density of label l (0 is the sea) and regions[l] its state, 1 up, or 0.
+pub fn Band.paint(mut b: Band, index: u64, lx: u64, order: [u64], shapes: [Shapes], chunk: u64, dens: [f64], flat: [f64], regions: [u8]) {
+    let w: u64 = lx * SS
+    let top: u64 = index * BAND * SS
+    let end: u64 = top + b.label.len() / w
+    std.slice.fill(mut b.label, 0)
+    std.slice.fill(mut b.seen, 0)
+    for c in order {
+        let s: view Shapes = shapes[c / chunk]
+        let k: u64 = c % chunk
+        if s.y0[k] >= end || s.y1[k] < top { continue }
+        let ink: u16 = (c + 1).to_u16()
+        for ri in s.ring_offs[k]..s.ring_offs[k + 1] {
+            let r: Ring = s.rings[ri]
+            if r.y0 >= end || r.y1 < top { continue }
+            for y in std.num.max(r.y0, top)..std.num.min(r.y1 + 1, end) {
+                let at: u64 = r.at + y - r.y0
+                draw_row(mut b.label[(y - top) * w..(y - top + 1) * w], s.spans[s.starts[at].to_u64()..s.starts[at + 1].to_u64()], ink)
+            }
+        }
+    }
+    average(b.label, w, lx, dens, flat, regions, mut b.d, mut b.state, mut b.seen)
+}
+
+fn draw_row(mut row: [u16], spans: [Span], ink: u16) {
+    for s in spans {
+        let a: u64 = s.a.to_u64()
+        let b: u64 = std.num.min(s.b.to_u64() + 1, row.len())
+        for x in a..b { row[x] = ink }
+    }
+}
+
+fn average(label: [u16], w: u64, lx: u64, dens: [f64], flat: [f64], regions: [u8], mut d: [f64], mut state: [u8], mut seen: [u8]) {
+    for y in 0..d.len() / lx {
+        let at: u64 = y * 4 * w
+        average_row(
+            label[at..at + w], label[at + w..at + 2 * w], label[at + 2 * w..at + 3 * w], label[at + 3 * w..at + 4 * w],
+            dens, flat, regions, mut d[y * lx..(y + 1) * lx], mut state[y * lx..(y + 1) * lx], mut seen,
+        )
+    }
+}
+
+fn average_row(a: [u16], b: [u16], c: [u16], e: [u16], dens: [f64], flat: [f64], regions: [u8], mut out: [f64], mut state: [u8], mut seen: [u8]) {
+    for x in 0..out.len() {
+        let p: u64 = four(a, x * 4)
+        let q: u64 = four(b, x * 4)
+        let r: u64 = four(c, x * 4)
+        let s: u64 = four(e, x * 4)
+        let l: u64 = p & 0xffff
+        state[x] = regions[(r >> 32) & 0xffff]
+        if (p ^ q) | (p ^ r) | (p ^ s) | (p ^ (l | l << 16 | l << 32 | l << 48)) == 0 {
+            seen[l] = 1
+            out[x] = flat[l]
+        } else {
+            out[x] = (((row_sum(p, dens, mut seen) + row_sum(q, dens, mut seen)) + row_sum(r, dens, mut seen)) + row_sum(s, dens, mut seen)) / 16.0
+        }
+    }
+}
+
+/// Four consecutive labels, the first in the low bits.
+@inline(always)
+fn four(v: [u16], at: u64) -> u64 {
+    let s: [u16] = v[at..at + 4]
+    s[0].to_u64() | s[1].to_u64() << 16 | s[2].to_u64() << 32 | s[3].to_u64() << 48
+}
+
+@inline(always)
+fn row_sum(v: u64, dens: [f64], mut seen: [u8]) -> f64 {
+    let a: u64 = v & 0xffff
+    let b: u64 = v >> 16 & 0xffff
+    let c: u64 = v >> 32 & 0xffff
+    let d: u64 = v >> 48
+    seen[a] = 1
+    seen[b] = 1
+    seen[c] = 1
+    seen[d] = 1
+    ((dens[a] + dens[b]) + dens[c]) + dens[d]
+}

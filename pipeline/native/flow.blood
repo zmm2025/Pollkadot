@@ -1,0 +1,410 @@
+/// One flow step: blur the density, solve for the velocity field, move every point through it.
+namespace native.flow
+
+@derive(Copy)
+struct M { a: simd<f64, 4>, b: simd<f64, 4>, c: simd<f64, 4>, d: simd<f64, 4> }
+
+@inline(always)
+fn splat(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+
+@inline(always)
+fn load(xs: [f64], at: u64) -> simd<f64, 4> { std.simd.f64x4.load_slice(xs, at) }
+
+@inline(always)
+fn pick(m: M, i: u64) -> simd<f64, 4> { std.simd.f64x4.from_array([m.a.lane(i), m.b.lane(i), m.c.lane(i), m.d.lane(i)]) }
+
+@inline(always)
+fn transpose(m: M) -> M { M { a: pick(m, 0), b: pick(m, 1), c: pick(m, 2), d: pick(m, 3) } }
+
+/// The grid's buffers, reused from step to step.
+pub struct Field {
+    lx: u64
+    ly: u64
+    /// Points integrate through lx + 2 by ly + 2 cells: a copy of the edge surrounds the grid.
+    stride: u64
+    across: native.fft.Plan
+    down: native.fft.Plan
+    kx2: Vec<f64>
+    ky2: Vec<f64>
+    /// Density after blurring, row by row.
+    d: Vec<f64>
+    /// The transform's two layouts: columns in groups of 4, then rows in groups of 4.
+    cols: Vec<simd<f64, 4>>
+    rows: Vec<simd<f64, 4>>
+    psi: Vec<f64>
+    /// Density, x and y gradient, and final density of each cell, side by side.
+    cell: Vec<simd<f64, 4>>
+}
+
+pub fn Field.new(lx: u64, ly: u64) -> Field needs { native.fft.Libm } {
+    let pi: f64 = 3.141592653589793
+    let kx2: Vec<f64> = []
+    let ky2: Vec<f64> = []
+    for i in 0..lx { let k: f64 = pi * i.to_f64() / lx.to_f64(); kx2.push(k * k) }
+    for i in 0..(ly + 3) / 4 * 4 { let k: f64 = pi * i.to_f64() / ly.to_f64(); ky2.push(k * k) }
+    let gx: u64 = (lx + 3) / 4
+    let gy: u64 = (ly + 3) / 4
+    let zero: simd<f64, 4> = splat(0.0)
+    Field {
+        lx, ly, stride: lx + 2, across: native.fft.Plan.new(lx), down: native.fft.Plan.new(ly), kx2: move kx2, ky2: move ky2,
+        d: Vec.filled<f64>(lx * ly, 0.0), cols: Vec.filled<simd<f64, 4>>(gx * ly, zero), rows: Vec.filled<simd<f64, 4>>(gy * lx, zero),
+        psi: Vec.filled<f64>(lx * ly, 0.0), cell: Vec.filled<simd<f64, 4>>((lx + 2) * (ly + 2), zero),
+    }
+}
+
+// ---------- blur ----------
+
+/// scipy.ndimage.gaussian_filter: down the columns, then along the rows, mirrored at the edges.
+/// kernel[j] is the weight at distance j. raw(y) gives row y of the unblurred density.
+pub fn Field.blur(mut f: Field, bands: [native.raster.Band], kernel: [f64]) needs { std.tasks.Tasks } {
+    let lx: u64 = f.lx
+    let ly: u64 = f.ly
+    std.tasks.par_for_chunks_mut(mut f.d, 4 * lx) { i, mut out =>
+        let tmp: Vec<f64> = Vec.filled<f64>(lx + 2 * kernel.len(), 0.0)
+        for k in 0..out.len() / lx { blur_row(bands, lx, ly, kernel, i * 4 + k, mut tmp, mut out[k * lx..(k + 1) * lx]) }
+    }
+}
+
+@inline(always)
+fn mirror(i: i64, n: u64) -> u64 {
+    if i < 0 { (-1 - i).to_u64() } else if i.to_u64() >= n { 2 * n - 1 - i.to_u64() } else { i.to_u64() }
+}
+
+@inline(always)
+fn row_of(bands: [native.raster.Band], lx: u64, y: u64) -> [f64] {
+    let r: u64 = y % native.raster.BAND
+    bands[y / native.raster.BAND].d[r * lx..(r + 1) * lx]
+}
+
+fn blur_row(bands: [native.raster.Band], lx: u64, ly: u64, w: [f64], y: u64, mut tmp: [f64], mut out: [f64]) {
+    let r: u64 = w.len() - 1
+    // down: tmp[r..r + lx] holds this row, with room either side for the mirrored edge
+    scale_row(row_of(bands, lx, y), w[0], mut tmp[r..r + lx])
+    let j: u64 = r
+    while j > 0 {
+        let up: u64 = mirror(y.to_i64() - j.to_i64(), ly)
+        let dn: u64 = mirror(y.to_i64() + j.to_i64(), ly)
+        add_pair(row_of(bands, lx, up), row_of(bands, lx, dn), w[j], mut tmp[r..r + lx])
+        j -= 1
+    }
+    for k in 0..r {
+        tmp[r - 1 - k] = tmp[r + k]
+        tmp[r + lx + k] = tmp[r + lx - 1 - k]
+    }
+    // along
+    scale_row(tmp[r..r + lx], w[0], mut out)
+    j = r
+    while j > 0 {
+        add_pair(tmp[r - j..r - j + lx], tmp[r + j..r + j + lx], w[j], mut out)
+        j -= 1
+    }
+}
+
+fn scale_row(a: [f64], w: f64, mut out: [f64]) {
+    let n: u64 = out.len()
+    for i in 0..n { out[i] = a[i] * w }
+}
+
+fn add_pair(a: [f64], b: [f64], w: f64, mut out: [f64]) {
+    let n: u64 = out.len()
+    for i in 0..n { out[i] = out[i] + (a[i] + b[i]) * w }
+}
+
+// ---------- Poisson ----------
+
+/// Solves lap(psi) = d - mean(d) with no flow through the edges, by cosine transform.
+pub fn Field.solve(mut f: Field, mean: f64) needs { std.tasks.Tasks } {
+    let lx: u64 = f.lx
+    let ly: u64 = f.ly
+    let gx: u64 = (lx + 3) / 4
+    let gy: u64 = (ly + 3) / 4
+    let fct: f64 = 1.0 / (4 * lx * ly).to_f64().sqrt()
+    let d: [f64] = f.d
+    let down: view native.fft.Plan = f.down
+    std.tasks.par_for_chunks_mut(mut f.cols, 2 * ly) { i, mut c =>
+        let s: native.fft.Scratch = down.scratch()
+        for g in 0..c.len() / ly { col_forward(d, lx, ly, (2 * i + g) * 4, mean, down, fct, mut c[g * ly..(g + 1) * ly], mut s) }
+    }
+    let cols: [simd<f64, 4>] = f.cols
+    let across: view native.fft.Plan = f.across
+    let kx2: [f64] = f.kx2
+    let ky2: [f64] = f.ky2
+    std.tasks.par_for_chunks_mut(mut f.rows, 2 * lx) { i, mut c =>
+        let s: native.fft.Scratch = across.scratch()
+        for g in 0..c.len() / lx { row_forward(cols, gx, ly, 2 * i + g, across, kx2, ky2, mut c[g * lx..(g + 1) * lx], mut s) }
+    }
+    let rows: [simd<f64, 4>] = f.rows
+    std.tasks.par_for_chunks_mut(mut f.cols, 2 * ly) { i, mut c =>
+        let s: native.fft.Scratch = down.scratch()
+        for g in 0..c.len() / ly { col_back(rows, lx, gy, 2 * i + g, down, fct, mut c[g * ly..(g + 1) * ly], mut s) }
+    }
+    let back: [simd<f64, 4>] = f.cols
+    std.tasks.par_for_chunks_mut(mut f.psi, 8 * lx) { i, mut out =>
+        let s: native.fft.Scratch = across.scratch()
+        let c: Vec<simd<f64, 4>> = Vec.filled<simd<f64, 4>>(lx, splat(0.0))
+        let r: u64 = 0
+        while r * lx < out.len() {
+            gather_rows(back, gx, ly, i * 2 + r / 4, mut c)
+            across.dct3(mut c, mut s, 1.0)
+            let n: u64 = std.num.min(4, out.len() / lx - r)
+            for k in 0..n { store_lane(c, k, mut out[(r + k) * lx..(r + k + 1) * lx]) }
+            r += 4
+        }
+    }
+}
+
+fn store_lane(c: [simd<f64, 4>], k: u64, mut out: [f64]) {
+    for x in 0..out.len() { out[x] = c[x].lane(k) }
+}
+
+fn col_forward(d: [f64], lx: u64, ly: u64, x: u64, mean: f64, p: native.fft.Plan, fct: f64, mut c: [simd<f64, 4>], mut s: native.fft.Scratch) {
+    let m: simd<f64, 4> = splat(mean)
+    if x + 4 <= lx {
+        for y in 0..ly { c[y] = load(d, y * lx + x) - m }
+    } else {
+        for y in 0..ly {
+            let v: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+            for k in 0..lx - x { v[k] = d[y * lx + x + k] - mean }
+            c[y] = std.simd.f64x4.from_array(v)
+        }
+    }
+    p.dct2(mut c, mut s, fct)
+}
+
+/// Rows 4 g .. 4 g + 3 of the column layout, one vector per x.
+fn gather_rows(cols: [simd<f64, 4>], gx: u64, ly: u64, g: u64, mut c: [simd<f64, 4>]) {
+    let zero: simd<f64, 4> = splat(0.0)
+    let lx: u64 = c.len()
+    for b in 0..gx {
+        let at: u64 = b * ly + 4 * g
+        let m: M = if 4 * g + 4 <= ly { M { a: cols[at], b: cols[at + 1], c: cols[at + 2], d: cols[at + 3] } } else {
+            let left: u64 = ly - 4 * g
+            M { a: cols[at], b: if left > 1 { cols[at + 1] } else { zero }, c: if left > 2 { cols[at + 2] } else { zero }, d: zero }
+        }
+        let t: M = transpose(m)
+        if b * 4 + 4 <= lx {
+            c[b * 4] = t.a
+            c[b * 4 + 1] = t.b
+            c[b * 4 + 2] = t.c
+            c[b * 4 + 3] = t.d
+        } else {
+            c[b * 4] = t.a
+            if b * 4 + 1 < lx { c[b * 4 + 1] = t.b }
+            if b * 4 + 2 < lx { c[b * 4 + 2] = t.c }
+        }
+    }
+}
+
+fn row_forward(cols: [simd<f64, 4>], gx: u64, ly: u64, g: u64, p: native.fft.Plan, kx2: [f64], ky2: [f64], mut c: [simd<f64, 4>], mut s: native.fft.Scratch) {
+    gather_rows(cols, gx, ly, g, mut c)
+    p.dct2(mut c, mut s, 1.0)
+    let ky: simd<f64, 4> = load(ky2, 4 * g)
+    for x in 0..c.len() {
+        if x == 0 && g == 0 {
+            let v: [f64; 4] = (-c[0] / std.simd.f64x4.from_array([1.0, ky2[1] + kx2[0], ky2[2] + kx2[0], ky2[3] + kx2[0]])).to_array()
+            c[0] = std.simd.f64x4.from_array([0.0, v[1], v[2], v[3]])
+        } else {
+            c[x] = -c[x] / (ky + splat(kx2[x]))
+        }
+    }
+}
+
+fn col_back(rows: [simd<f64, 4>], lx: u64, gy: u64, b: u64, p: native.fft.Plan, fct: f64, mut c: [simd<f64, 4>], mut s: native.fft.Scratch) {
+    let zero: simd<f64, 4> = splat(0.0)
+    let ly: u64 = c.len()
+    let x: u64 = b * 4
+    for g in 0..gy {
+        let at: u64 = g * lx + x
+        let m: M = if x + 4 <= lx { M { a: rows[at], b: rows[at + 1], c: rows[at + 2], d: rows[at + 3] } } else {
+            let left: u64 = lx - x
+            M { a: rows[at], b: if left > 1 { rows[at + 1] } else { zero }, c: if left > 2 { rows[at + 2] } else { zero }, d: zero }
+        }
+        let t: M = transpose(m)
+        if g * 4 + 4 <= ly {
+            c[g * 4] = t.a
+            c[g * 4 + 1] = t.b
+            c[g * 4 + 2] = t.c
+            c[g * 4 + 3] = t.d
+        } else {
+            c[g * 4] = t.a
+            if g * 4 + 1 < ly { c[g * 4 + 1] = t.b }
+            if g * 4 + 2 < ly { c[g * 4 + 2] = t.c }
+        }
+    }
+    p.dct3(mut c, mut s, fct)
+}
+
+// ---------- velocity ----------
+
+/// Lays out what a point needs from each cell. The flow is grad(psi) / rho(t), where rho goes
+/// from the blurred density to its mean.
+pub fn Field.set_cells(mut f: Field, mean: f64) needs { std.tasks.Tasks } {
+    let lx: u64 = f.lx
+    let ly: u64 = f.ly
+    let d: [f64] = f.d
+    let psi: [f64] = f.psi
+    std.tasks.par_for_chunks_mut(mut f.cell, 8 * f.stride) { i, mut out =>
+        for k in 0..out.len() / (lx + 2) {
+            let y: u64 = std.num.min(std.num.max(i * 8 + k, 1), ly) - 1
+            cell_row(d[y * lx..(y + 1) * lx], psi, lx, ly, y, mean, mut out[k * (lx + 2)..(k + 1) * (lx + 2)])
+        }
+    }
+}
+
+fn cell_row(d: [f64], psi: [f64], lx: u64, ly: u64, y: u64, mean: f64, mut out: [simd<f64, 4>]) {
+    let here: [f64] = psi[y * lx..(y + 1) * lx]
+    let edge: bool = y == 0 || y + 1 == ly
+    let up: [f64] = if y == 0 { here } else { psi[(y - 1) * lx..y * lx] }
+    let dn: [f64] = if y + 1 == ly { here } else { psi[(y + 1) * lx..(y + 2) * lx] }
+    let by: f64 = if edge { 1.0 } else { 0.5 }
+    for x in 1..lx - 1 {
+        out[x + 1] = std.simd.f64x4.from_array([d[x], (here[x + 1] - here[x - 1]) * 0.5, (dn[x] - up[x]) * by, mean])
+    }
+    out[1] = std.simd.f64x4.from_array([d[0], here[1] - here[0], (dn[0] - up[0]) * by, mean])
+    out[lx] = std.simd.f64x4.from_array([d[lx - 1], here[lx - 1] - here[lx - 2], (dn[lx - 1] - up[lx - 1]) * by, mean])
+    out[0] = out[1]
+    out[lx + 1] = out[lx]
+}
+
+@derive(Copy)
+struct Vel { x: simd<f64, 4>, y: simd<f64, 4> }
+
+@inline(always)
+fn floor4(v: simd<f64, 4>) -> simd<f64, 4> {
+    let a: [f64; 4] = v.to_array()
+    std.simd.f64x4.from_array([a[0].floor(), a[1].floor(), a[2].floor(), a[3].floor()])
+}
+
+/// Bilinear lookup of one point, in scipy.ndimage.map_coordinates' order of operations.
+@inline(always)
+fn blend(cell: [simd<f64, 4>], at: u64, stride: u64, x0: f64, x1: f64, y0: f64, y1: f64) -> simd<f64, 4> {
+    let c: [simd<f64, 4>] = cell[at..at + stride + 2]
+    let wx0: simd<f64, 4> = splat(x0)
+    let wx1: simd<f64, 4> = splat(x1)
+    let wy0: simd<f64, 4> = splat(y0)
+    let wy1: simd<f64, 4> = splat(y1)
+    ((c[0] * wy0 * wx0 + c[1] * wy0 * wx1) + c[stride] * wy1 * wx0) + c[stride + 1] * wy1 * wx1
+}
+
+/// The velocity at four points, each at its own time.
+@inline(always)
+fn velocity(cell: [simd<f64, 4>], stride: u64, xmax: simd<f64, 4>, ymax: simd<f64, 4>, px: simd<f64, 4>, py: simd<f64, 4>, t: simd<f64, 4>) -> Vel {
+    let one: simd<f64, 4> = splat(1.0)
+    let cx: simd<f64, 4> = px - splat(0.5)
+    let cy: simd<f64, 4> = py - splat(0.5)
+    let fx: simd<f64, 4> = floor4(cx)
+    let fy: simd<f64, 4> = floor4(cy)
+    let x0: [f64; 4] = (one - (cx - fx)).to_array()
+    let y0: [f64; 4] = (one - (cy - fy)).to_array()
+    let x1: [f64; 4] = (one - (one - (cx - fx))).to_array()
+    let y1: [f64; 4] = (one - (one - (cy - fy))).to_array()
+    // past an edge both neighbours are the edge cell, which is what the border holds
+    let ix: simd<f64, 4> = std.simd.f64x4.min(std.simd.f64x4.max(fx, splat(-1.0)), xmax) + one
+    let iy: simd<f64, 4> = std.simd.f64x4.min(std.simd.f64x4.max(fy, splat(-1.0)), ymax) + one
+    let at: [f64; 4] = (iy * splat(stride.to_f64()) + ix).to_array()
+    let m: M = transpose(M {
+        a: blend(cell, at[0].to_u64(), stride, x0[0], x1[0], y0[0], y1[0]),
+        b: blend(cell, at[1].to_u64(), stride, x0[1], x1[1], y0[1], y1[1]),
+        c: blend(cell, at[2].to_u64(), stride, x0[2], x1[2], y0[2], y1[2]),
+        d: blend(cell, at[3].to_u64(), stride, x0[3], x1[3], y0[3], y1[3]),
+    })
+    let rho: simd<f64, 4> = (one - t) * m.a + t * m.d
+    Vel { x: m.b / rho, y: m.c / rho }
+}
+
+const LANES: u64 = 128
+
+/// Scratch for a batch of points: position, clock, step and the four slopes.
+pub struct Batch { x: Vec<f64>, y: Vec<f64>, t: Vec<f64>, id: Vec<u32>, h: Vec<simd<f64, 4>>, k1: Vec<Vel>, k2: Vec<Vel>, k3: Vec<Vel> }
+
+pub fn Batch.new() -> Batch {
+    let z: simd<f64, 4> = splat(0.0)
+    let v: Vel = Vel { x: z, y: z }
+    let g: u64 = LANES / 4
+    Batch {
+        x: Vec.filled<f64>(LANES, 0.0), y: Vec.filled<f64>(LANES, 0.0), t: Vec.filled<f64>(LANES, 0.0), id: Vec.filled<u32>(LANES, 0),
+        h: Vec.filled<simd<f64, 4>>(g, z), k1: Vec.filled<Vel>(g, v), k2: Vec.filled<Vel>(g, v), k3: Vec.filled<Vel>(g, v),
+    }
+}
+
+/// Moves points along the flow from time 0 to 1 with fourth-order Runge-Kutta. Every point has
+/// its own clock and takes steps of at most a quarter of a cell. Returns the most steps any took.
+pub fn integrate(cell: [simd<f64, 4>], lx: u64, ly: u64, from: [native.geom.Pt], mut out: [native.geom.Pt], mut b: Batch) -> u64 {
+    let most: u64 = 0
+    let at: u64 = 0
+    while at < from.len() {
+        let n: u64 = std.num.min(LANES, from.len() - at)
+        most = std.num.max(most, run_batch(cell, lx, ly, from[at..at + n], mut out[at..at + n], mut b))
+        at += n
+    }
+    most
+}
+
+fn run_batch(cell: [simd<f64, 4>], lx: u64, ly: u64, from: [native.geom.Pt], mut out: [native.geom.Pt], mut b: Batch) -> u64 {
+    let stride: u64 = lx + 2
+    let xm: simd<f64, 4> = splat(lx.to_f64() - 1.0)
+    let ym: simd<f64, 4> = splat(ly.to_f64() - 1.0)
+    let half: simd<f64, 4> = splat(0.5)
+    let one: simd<f64, 4> = splat(1.0)
+    let two: simd<f64, 4> = splat(2.0)
+    let n: u64 = from.len()
+    for i in 0..n {
+        b.x[i] = from[i].x
+        b.y[i] = from[i].y
+        b.t[i] = 0.0
+        b.id[i] = i.to_u32()
+    }
+    let steps: u64 = 0
+    while n > 0 {
+        steps += 1
+        // fill the last group with copies of a live point
+        let g: u64 = (n + 3) / 4
+        for i in n..g * 4 { b.x[i] = b.x[0]; b.y[i] = b.y[0]; b.t[i] = b.t[0] }
+        for i in 0..g {
+            let t: simd<f64, 4> = load(b.t, i * 4)
+            let v: Vel = velocity(cell, stride, xm, ym, load(b.x, i * 4), load(b.y, i * 4), t)
+            let speed: simd<f64, 4> = std.simd.f64x4.max((v.x * v.x + v.y * v.y).sqrt(), splat(1e-9))
+            b.h[i] = std.simd.f64x4.min(std.simd.f64x4.min(splat(1.0 / 25.0), splat(0.25) / speed), one - t)
+            b.k1[i] = v
+        }
+        for i in 0..g {
+            let h: simd<f64, 4> = half * b.h[i]
+            let v: Vel = b.k1[i]
+            b.k2[i] = velocity(cell, stride, xm, ym, load(b.x, i * 4) + h * v.x, load(b.y, i * 4) + h * v.y, load(b.t, i * 4) + h)
+        }
+        for i in 0..g {
+            let h: simd<f64, 4> = half * b.h[i]
+            let v: Vel = b.k2[i]
+            b.k3[i] = velocity(cell, stride, xm, ym, load(b.x, i * 4) + h * v.x, load(b.y, i * 4) + h * v.y, load(b.t, i * 4) + h)
+        }
+        for i in 0..g {
+            let h: simd<f64, 4> = b.h[i]
+            let (v1, v2, v3) = (b.k1[i], b.k2[i], b.k3[i])
+            let x: simd<f64, 4> = load(b.x, i * 4)
+            let y: simd<f64, 4> = load(b.y, i * 4)
+            let t: simd<f64, 4> = load(b.t, i * 4)
+            let v4: Vel = velocity(cell, stride, xm, ym, x + h * v3.x, y + h * v3.y, t + h)
+            let sixth: simd<f64, 4> = h / splat(6.0)
+            let nx: simd<f64, 4> = x + sixth * (((v1.x + two * v2.x) + two * v3.x) + v4.x)
+            let ny: simd<f64, 4> = y + sixth * (((v1.y + two * v2.y) + two * v3.y) + v4.y)
+            std.simd.f64x4.min(std.simd.f64x4.max(nx, half), xm + half).store_slice(mut b.x, i * 4)
+            std.simd.f64x4.min(std.simd.f64x4.max(ny, half), ym + half).store_slice(mut b.y, i * 4)
+            (t + h).store_slice(mut b.t, i * 4)
+        }
+        // finished points leave, the rest close up
+        let w: u64 = 0
+        for i in 0..n {
+            if b.t[i] < 1.0 - 1e-12 {
+                b.x[w] = b.x[i]
+                b.y[w] = b.y[i]
+                b.t[w] = b.t[i]
+                b.id[w] = b.id[i]
+                w += 1
+            } else {
+                out[b.id[i].to_u64()] = native.geom.Pt { x: b.x[i], y: b.y[i] }
+            }
+        }
+        n = w
+    }
+    steps
+}

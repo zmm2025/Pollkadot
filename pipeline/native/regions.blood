@@ -1,0 +1,261 @@
+/// The anchored mode's flow: every state is a closed region, and points at its border stay put.
+namespace native.regions
+
+const ROWS: u64 = 16
+
+/// The conjugate gradient's vectors for a band of grid rows, and its share of each dot product.
+struct Strip { x: Vec<f64>, r: Vec<f64>, q: Vec<f64>, rz: f64, rr: f64, pq: f64 }
+
+pub struct Regions {
+    lx: u64
+    ly: u64
+    /// State of each cell, 1 up, or 0 for the sea.
+    state: Vec<u8>
+    /// 1.0 where a cell and its right (lower) neighbour are in the same state.
+    right: Vec<f64>
+    down: Vec<f64>
+    /// Number of neighbours in the same state, and its inverse.
+    deg: Vec<f64>
+    inv: Vec<f64>
+    /// Connected piece of each cell (0 is the sea) and the mean density of each piece.
+    piece: Vec<u32>
+    mean: Vec<f64>
+    size: Vec<f64>
+    p: Vec<f64>
+    psi: Vec<f64>
+    strips: Vec<Strip>
+    rounds: u64
+}
+
+pub fn Regions.new(lx: u64, ly: u64) -> Regions {
+    let n: u64 = lx * ly
+    let strips: Vec<Strip> = []
+    let y: u64 = 0
+    while y < ly {
+        let m: u64 = std.num.min(ROWS, ly - y) * lx
+        strips.push(Strip { x: Vec.filled<f64>(m, 0.0), r: Vec.filled<f64>(m, 0.0), q: Vec.filled<f64>(m, 0.0), rz: 0.0, rr: 0.0, pq: 0.0 })
+        y += ROWS
+    }
+    Regions {
+        lx, ly, state: Vec.filled<u8>(n, 0), right: Vec.filled<f64>(n, 0.0), down: Vec.filled<f64>(n, 0.0), deg: Vec.filled<f64>(n, 0.0),
+        inv: Vec.filled<f64>(n, 0.0), piece: Vec.filled<u32>(n, 0), mean: [], size: [], p: Vec.filled<f64>(n, 0.0), psi: Vec.filled<f64>(n, 0.0),
+        strips: move strips, rounds: 0,
+    }
+}
+
+/// Finds the closed regions of the state grid and each one's mean density.
+pub fn Regions.setup(mut g: Regions, bands: [native.raster.Band], d: [f64]) {
+    let lx: u64 = g.lx
+    let ly: u64 = g.ly
+    let at: u64 = 0
+    for b in bands { for s in b.state { g.state[at] = s; at += 1 } }
+    for y in 0..ly {
+        for x in 0..lx {
+            let i: u64 = y * lx + x
+            let s: u8 = g.state[i]
+            g.right[i] = if s != 0 && x + 1 < lx && g.state[i + 1] == s { 1.0 } else { 0.0 }
+            g.down[i] = if s != 0 && y + 1 < ly && g.state[i + lx] == s { 1.0 } else { 0.0 }
+        }
+    }
+    for y in 0..ly {
+        for x in 0..lx {
+            let i: u64 = y * lx + x
+            let left: f64 = if x > 0 { g.right[i - 1] } else { 0.0 }
+            let up: f64 = if y > 0 { g.down[i - lx] } else { 0.0 }
+            let k: f64 = g.right[i] + g.down[i] + left + up
+            g.deg[i] = k
+            g.inv[i] = if g.state[i] == 0 { 0.0 } else { 1.0 / std.f64.max(k, 1.0) }
+        }
+    }
+    // flood fill
+    for i in 0..lx * ly { g.piece[i] = 0 }
+    g.mean = [0.0]
+    g.size = [0.0]
+    let stack: Vec<u64> = []
+    for start in 0..lx * ly {
+        if g.state[start] == 0 || g.piece[start] != 0 { continue }
+        let id: u32 = g.mean.len().to_u32()
+        g.mean.push(0.0)
+        g.size.push(0.0)
+        g.piece[start] = id
+        stack.push(start)
+        while !stack.is_empty() {
+            let i: u64 = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            if g.right[i] != 0.0 && g.piece[i + 1] == 0 { g.piece[i + 1] = id; stack.push(i + 1) }
+            if g.down[i] != 0.0 && g.piece[i + lx] == 0 { g.piece[i + lx] = id; stack.push(i + lx) }
+            if i % lx > 0 && g.right[i - 1] != 0.0 && g.piece[i - 1] == 0 { g.piece[i - 1] = id; stack.push(i - 1) }
+            if i >= lx && g.down[i - lx] != 0.0 && g.piece[i - lx] == 0 { g.piece[i - lx] = id; stack.push(i - lx) }
+        }
+    }
+    for i in 0..lx * ly {
+        let k: u64 = g.piece[i].to_u64()
+        g.mean[k] = g.mean[k] + d[i]
+        g.size[k] = g.size[k] + 1.0
+    }
+    for k in 1..g.mean.len() { g.mean[k] = g.mean[k] / g.size[k] }
+}
+
+/// Four running sums, so the products vectorise. Only the last bits depend on the order.
+@inline(always)
+fn dot(a: [f64], b: [f64], c: [f64]) -> f64 {
+    let s: simd<f64, 4> = std.simd.f64x4.splat(0.0)
+    let n: u64 = a.len() / 4
+    for i in 0..n { s = s + std.simd.f64x4.load_slice(a, i * 4) * std.simd.f64x4.load_slice(b, i * 4) * std.simd.f64x4.load_slice(c, i * 4) }
+    let t: f64 = s.reduce_add()
+    for i in n * 4..a.len() { t += a[i] * b[i] * c[i] }
+    t
+}
+
+@inline(always)
+fn dot2(a: [f64], b: [f64]) -> f64 {
+    let s: simd<f64, 4> = std.simd.f64x4.splat(0.0)
+    let n: u64 = a.len() / 4
+    for i in 0..n { s = s + std.simd.f64x4.load_slice(a, i * 4) * std.simd.f64x4.load_slice(b, i * 4) }
+    let t: f64 = s.reduce_add()
+    for i in n * 4..a.len() { t += a[i] * b[i] }
+    t
+}
+
+fn stencil_row(p: [f64], right: [f64], down: [f64], deg: [f64], lx: u64, ly: u64, y: u64, mut q: [f64]) {
+    let at: u64 = y * lx
+    let pc: [f64] = p[at..at + lx]
+    let g: [f64] = deg[at..at + lx]
+    let r: [f64] = right[at..at + lx]
+    // the first and last rows have no neighbour there: their weight is 0
+    let up: [f64] = if y > 0 { p[at - lx..at] } else { pc }
+    let wu: [f64] = if y > 0 { down[at - lx..at] } else { down[(ly - 1) * lx..ly * lx] }
+    let dn: [f64] = if y + 1 < ly { p[at + lx..at + 2 * lx] } else { pc }
+    let wd: [f64] = down[at..at + lx]
+    q[0] = (g[0] * pc[0] - up[0] * wu[0]) - pc[1] * r[0] - dn[0] * wd[0]
+    for x in 1..lx - 1 { q[x] = ((g[x] * pc[x] - (up[x] * wu[x] + pc[x - 1] * r[x - 1])) - pc[x + 1] * r[x]) - dn[x] * wd[x] }
+    let z: u64 = lx - 1
+    q[z] = (g[z] * pc[z] - (up[z] * wu[z] + pc[z - 1] * r[z - 1])) - dn[z] * wd[z]
+}
+
+/// Solves lap(psi) = d - (mean of the piece) with no flow between regions, by conjugate
+/// gradients with the diagonal as preconditioner, to scipy's stopping rule (relative residual 1e-7).
+pub fn Regions.solve(mut g: Regions, d: [f64]) needs { std.tasks.Tasks } {
+    let lx: u64 = g.lx
+    let ly: u64 = g.ly
+    let inv: [f64] = g.inv
+    let deg: [f64] = g.deg
+    let right: [f64] = g.right
+    let down: [f64] = g.down
+    let piece: [u32] = g.piece
+    let mean: [f64] = g.mean
+    std.tasks.par_for_chunks_mut(mut g.strips, 1) { i, mut ss =>
+        let at: u64 = i * ROWS * lx
+        let m: u64 = ss[0].r.len()
+        for k in 0..m {
+            ss[0].x[k] = 0.0
+            let id: u64 = piece[at + k].to_u64()
+            ss[0].r[k] = if id == 0 { 0.0 } else { mean[id] - d[at + k] }
+        }
+        ss[0].rr = dot2(ss[0].r, ss[0].r)
+        ss[0].rz = dot(ss[0].r, ss[0].r, inv[at..at + m])
+    }
+    let rr: f64 = 0.0
+    let rz: f64 = 0.0
+    for s in g.strips { rr += s.rr; rz += s.rz }
+    let stop: f64 = 1e-7 * rr.sqrt()
+    let beta: f64 = 0.0
+    g.rounds = 0
+    while g.rounds < 20000 && rr.sqrt() >= stop && rr > 0.0 {
+        let strips: [Strip] = g.strips
+        let b: f64 = beta
+        std.tasks.par_for_chunks_mut(mut g.p, ROWS * lx) { i, mut p =>
+            let r: [f64] = strips[i].r
+            let v: [f64] = inv[i * ROWS * lx..i * ROWS * lx + p.len()]
+            if b == 0.0 { for k in 0..p.len() { p[k] = r[k] * v[k] } } else { for k in 0..p.len() { p[k] = p[k] * b + r[k] * v[k] } }
+        }
+        let p: [f64] = g.p
+        std.tasks.par_for_chunks_mut(mut g.strips, 1) { i, mut ss =>
+            let m: u64 = ss[0].r.len()
+            for k in 0..m / lx { stencil_row(p, right, down, deg, lx, ly, i * ROWS + k, mut ss[0].q[k * lx..(k + 1) * lx]) }
+            ss[0].pq = dot2(ss[0].q, p[i * ROWS * lx..i * ROWS * lx + m])
+        }
+        let pq: f64 = 0.0
+        for s in g.strips { pq += s.pq }
+        let a: f64 = rz / pq
+        std.tasks.par_for_chunks_mut(mut g.strips, 1) { i, mut ss =>
+            let m: u64 = ss[0].r.len()
+            let ps: [f64] = p[i * ROWS * lx..i * ROWS * lx + m]
+            for k in 0..m { ss[0].x[k] = ss[0].x[k] + a * ps[k] }
+            for k in 0..m { ss[0].r[k] = ss[0].r[k] - a * ss[0].q[k] }
+            ss[0].rr = dot2(ss[0].r, ss[0].r)
+            ss[0].rz = dot(ss[0].r, ss[0].r, inv[i * ROWS * lx..i * ROWS * lx + m])
+        }
+        rr = 0.0
+        let next: f64 = 0.0
+        for s in g.strips { rr += s.rr; next += s.rz }
+        beta = next / rz
+        rz = next
+        g.rounds += 1
+    }
+    // centre each piece on zero
+    let shift: Vec<f64> = Vec.filled<f64>(g.mean.len(), 0.0)
+    let at: u64 = 0
+    for s in g.strips { for v in s.x { let id: u64 = g.piece[at].to_u64(); shift[id] = shift[id] + v; at += 1 } }
+    for k in 1..shift.len() { shift[k] = shift[k] / g.size[k] }
+    shift[0] = 0.0
+    at = 0
+    for s in g.strips { for v in s.x { g.psi[at] = v - shift[g.piece[at].to_u64()]; at += 1 } }
+}
+
+/// Fills the cells that points read: the gradient between faces, faded out near state borders.
+pub fn Regions.set_cells(g: Regions, mut f: native.flow.Field, sea: f64, taper: f64) needs { std.tasks.Tasks } {
+    let lx: u64 = g.lx
+    let ly: u64 = g.ly
+    let d: [f64] = f.d
+    let reach: i64 = (taper + 0.5).ceil().to_i64()
+    std.tasks.par_for_chunks_mut(mut f.cell, 8 * f.stride) { i, mut out =>
+        let gap: Vec<i64> = Vec.filled<i64>(lx, 0)
+        for k in 0..out.len() / (lx + 2) {
+            let y: u64 = std.num.min(std.num.max(i * 8 + k, 1), ly) - 1
+            region_row(g, d, y, sea, taper, reach, mut gap, mut out[k * (lx + 2)..(k + 1) * (lx + 2)])
+        }
+    }
+}
+
+/// Whether the cell and its four neighbours are all in one state (the grid's edge doesn't count).
+@inline(always)
+fn inner(g: Regions, x: u64, y: u64) -> bool {
+    let i: u64 = y * g.lx + x
+    g.state[i] != 0 && (x + 1 == g.lx || g.right[i] != 0.0) && (x == 0 || g.right[i - 1] != 0.0) && (y + 1 == g.ly || g.down[i] != 0.0) && (y == 0 || g.down[i - g.lx] != 0.0)
+}
+
+fn region_row(g: Regions, d: [f64], y: u64, sea: f64, taper: f64, reach: i64, mut gap: [i64], mut out: [simd<f64, 4>]) {
+    let lx: u64 = g.lx
+    let psi: [f64] = g.psi
+    // rows to the nearest cell in this column that is not inside a state, up to reach
+    for x in 0..lx {
+        let far: i64 = 0
+        while far < reach {
+            let up: bool = y.to_i64() - far >= 0 && !inner(g, x, (y.to_i64() - far).to_u64())
+            let dn: bool = y.to_i64() + far < g.ly.to_i64() && !inner(g, x, (y.to_i64() + far).to_u64())
+            if up || dn { break }
+            far += 1
+        }
+        gap[x] = far
+    }
+    for x in 0..lx {
+        let i: u64 = y * lx + x
+        let c: f64 = psi[i]
+        let e: f64 = if g.right[i] != 0.0 { psi[i + 1] - c } else { 0.0 }
+        let w: f64 = if x > 0 && g.right[i - 1] != 0.0 { c - psi[i - 1] } else { 0.0 }
+        let s: f64 = if g.down[i] != 0.0 { psi[i + lx] - c } else { 0.0 }
+        let n: f64 = if y > 0 && g.down[i - lx] != 0.0 { c - psi[i - lx] } else { 0.0 }
+        let near: i64 = reach * reach
+        for k in -reach + 1..reach {
+            let xx: i64 = x.to_i64() + k
+            if xx < 0 || xx >= lx.to_i64() || gap[xx.to_u64()] >= reach { continue }
+            near = std.num.min(near, k * k + gap[xx.to_u64()] * gap[xx.to_u64()])
+        }
+        let fade: f64 = std.f64.min(std.f64.max((near.to_f64().sqrt() - 0.5) / taper, 0.0), 1.0)
+        let mean: f64 = if g.state[i] != 0 { g.mean[g.piece[i].to_u64()] } else { sea }
+        out[x + 1] = std.simd.f64x4.from_array([d[i], 0.5 * (w + e) * fade, 0.5 * (n + s) * fade, mean])
+    }
+    out[0] = out[1]
+    out[lx + 1] = out[lx]
+}

@@ -1,0 +1,371 @@
+/// The cartogram solver's main loop, the counterpart of carto2.py.
+namespace native.carto
+
+pub struct Problem {
+    free: bool
+    /// Iterations of each stage: states only, counties, clean-up. Free mode uses only the middle one.
+    states: u64
+    main: u64
+    clean: u64
+    keep_best: bool
+    lx: u64
+    taper: f64
+    topo: native.geom.Topo
+    p: Vec<f64>
+    state: Vec<u64>
+    sigma: Vec<f64>
+    kernel_offs: Vec<u64>
+    kernels: Vec<f64>
+}
+
+/// What each iteration measured, for the log.
+pub struct Log { hist: Vec<f64>, steps: Vec<u64>, secs: Vec<f64>, t0: u64 }
+
+/// Everything one iteration works on. cur is the copy of the points that holds the current map.
+struct World {
+    parts: Vec<native.geom.Part>
+    cur: u64
+    area: Vec<f64>
+    shapes: Vec<native.raster.Shapes>
+    bands: Vec<native.raster.Band>
+    field: native.flow.Field
+}
+
+const COUNTIES: u64 = 16
+
+/// A finished state stage to go on from, or nothing: points in grid cells, arc offsets and flags.
+struct Start { pts: Vec<native.geom.Pt>, offs: Vec<u64>, keep: Vec<u64> }
+
+fn read(mut r: native.io.Reader) -> (Problem, Vec<native.geom.Pt>, Vec<u64>, Vec<native.geom.Pt>, Start) fails { native.io.Bad } {
+    let o: Vec<u64> = r.u64s()?
+    let taper: Vec<f64> = r.f64s()?
+    let xy: Vec<native.geom.Pt> = pairs(r.f64s()?)
+    let offs: Vec<u64> = r.u64s()?
+    let ring_offs: Vec<u64> = r.u64s()?
+    let ref_offs: Vec<u64> = r.u64s()?
+    let refs: Vec<u64> = r.u64s()?
+    let p: Vec<f64> = r.f64s()?
+    let state: Vec<u64> = r.u64s()?
+    let sigma: Vec<f64> = r.f64s()?
+    let kernel_offs: Vec<u64> = r.u64s()?
+    let kernels: Vec<f64> = r.f64s()?
+    let init: Vec<native.geom.Pt> = pairs(r.f64s()?)
+    let start: Start = Start { pts: pairs(r.f64s()?), offs: r.u64s()?, keep: r.u64s()? }
+    let topo: native.geom.Topo = native.geom.Topo { ring_offs: move ring_offs, ref_offs: move ref_offs, refs: move refs, part_of: [] }
+    let q: Problem = Problem {
+        lx: o[0], free: o[1] == 0, states: o[2], main: o[3], clean: o[4], keep_best: o[5] == 1, taper: taper[0],
+        topo: move topo, p: move p, state: move state, sigma: move sigma, kernel_offs: move kernel_offs, kernels: move kernels,
+    }
+    (move q, move xy, move offs, move init, move start)
+}
+
+fn pairs(v: [f64]) -> Vec<native.geom.Pt> {
+    let out: Vec<native.geom.Pt> = Vec.with_capacity<native.geom.Pt>(v.len() / 2)
+    for i in 0..v.len() / 2 { out.push(native.geom.Pt { x: v[2 * i], y: v[2 * i + 1] }) }
+    out
+}
+
+fn flat(v: [native.geom.Pt]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(v.len() * 2)
+    for p in v { out.push(p.x); out.push(p.y) }
+    out
+}
+
+/// Cuts every arc of copy `from` (or of `src` when it is given) into copy `to`.
+fn redensify(mut parts: Vec<native.geom.Part>, to: u64, src: [native.geom.Pt], offs: [u64], maxlen: f64) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut parts, 1) { _i, mut ps =>
+        let first: u64 = ps[0].first
+        let count: u64 = ps[0].count
+        let dst: native.geom.Arcs = std.mem.replace(mut ps[0].copies[to], native.geom.Arcs.new())
+        dst.clear()
+        let ones: Vec<u8> = []
+        for k in first..first + count {
+            let a: [native.geom.Pt] = src[offs[k]..offs[k + 1]]
+            while ones.len() < a.len() { ones.push(1) }
+            dst.push_dense(a, ones[0..a.len()], maxlen)
+        }
+        ps[0].copies[to] = move dst
+    }
+}
+
+/// Collects copy `cur` of every part into one list of points and arc offsets.
+fn gather(parts: [native.geom.Part], cur: u64) -> (Vec<native.geom.Pt>, Vec<u64>, Vec<u8>) {
+    let pts: Vec<native.geom.Pt> = []
+    let offs: Vec<u64> = [0]
+    let keep: Vec<u8> = []
+    for p in parts {
+        let base: u64 = pts.len()
+        for q in p.copies[cur].pts { pts.push(q) }
+        for k in p.copies[cur].keep { keep.push(k) }
+        for k in 1..p.count + 1 { offs.push(base + p.copies[cur].offs[k]) }
+    }
+    (move pts, move offs, move keep)
+}
+
+/// Moves every point through the current flow and cuts the arcs again, from copy `from` to copy `to`.
+fn advance(mut w: World, to: u64) -> u64 needs { std.tasks.Tasks } {
+    let cell: [simd<f64, 4>] = w.field.cell
+    let from: u64 = w.cur
+    let lx: u64 = w.field.lx
+    let ly: u64 = w.field.ly
+    std.tasks.par_for_chunks_mut(mut w.parts, 1) { _i, mut ps =>
+        let b: native.flow.Batch = native.flow.Batch.new()
+        let dst: native.geom.Arcs = std.mem.replace(mut ps[0].copies[to], native.geom.Arcs.new())
+        let moved: Vec<native.geom.Pt> = std.mem.replace(mut ps[0].moved, [])
+        let src: view native.geom.Arcs = ps[0].copies[from]
+        let n: u64 = src.pts.len()
+        while moved.len() < n { moved.push(native.geom.Pt { x: 0.0, y: 0.0 }) }
+        let steps: u64 = native.flow.integrate(cell, lx, ly, src.pts, mut moved[0..n], mut b)
+        dst.clear()
+        for k in 1..src.offs.len() {
+            let lo: u64 = src.offs[k - 1]
+            let hi: u64 = src.offs[k]
+            dst.push_dense(moved[lo..hi], src.keep[lo..hi], 0.5)
+        }
+        ps[0].steps = steps
+        ps[0].moved = move moved
+        ps[0].copies[to] = move dst
+    }
+    w.cur = to
+    let most: u64 = 0
+    for p in w.parts { most = std.num.max(most, p.steps) }
+    most
+}
+
+/// Fills w.area, and with draw set also the counties' sample runs.
+fn trace(mut w: World, t: native.geom.Topo, draw: bool) needs { std.tasks.Tasks } {
+    let parts: [native.geom.Part] = w.parts
+    let cur: u64 = w.cur
+    std.tasks.par_for_chunks_mut(mut w.shapes, 1) { _i, mut s => s[0].trace(t, parts, cur, draw) }
+    w.area.clear()
+    for s in w.shapes { for a in s.area { w.area.push(a) } }
+}
+
+/// The counterpart of rasterize(): areas, and the density grid in w.bands.
+fn rasterize(mut w: World, t: native.geom.Topo, p: [f64], state: [u64]) needs { std.tasks.Tasks } {
+    trace(mut w, t, true)
+    let n: u64 = p.len()
+    let lx: u64 = w.field.lx
+    let ly: u64 = w.field.ly
+    let land: f64 = native.geom.sum(p) / native.geom.sum(w.area)
+    let dens: Vec<f64> = [land]
+    let region_of: Vec<u8> = [0]
+    for i in 0..n {
+        dens.push(p[i] / std.f64.max(w.area[i], 1e-9))
+        region_of.push((state[i] + 1).to_u8())
+    }
+    // the mean of 16 equal samples, added up in the same order as unequal ones
+    let flat: Vec<f64> = []
+    for d in dens {
+        let row: f64 = ((d + d) + d) + d
+        flat.push((((row + row) + row) + row) / 16.0)
+    }
+    let order: Vec<u64> = []
+    for i in 0..n { order.push(i) }
+    let area: [f64] = w.area
+    order.sort_by_key(|i: u64| -> f64 { -area[i] })
+    let shapes: [native.raster.Shapes] = w.shapes
+    std.tasks.par_for_chunks_mut(mut w.bands, 1) { i, mut b => b[0].paint(i, lx, order, shapes, COUNTIES, dens, flat, region_of) }
+    // a county too small to cover any sample still counts, at its first ring's centre
+    for c in 0..n {
+        let seen: bool = false
+        for b in w.bands { if b.seen[c + 1] != 0 { seen = true; break } }
+        if seen { continue }
+        let xs: Vec<f64> = []
+        let ys: Vec<f64> = []
+        native.geom.push_ring(t, w.parts, w.cur, t.ring_offs[c], mut xs, mut ys)
+        let (sx, sy) = (0.0f64, 0.0f64)
+        for x in xs { sx += x }
+        for y in ys { sy += y }
+        let m: f64 = xs.len().to_f64()
+        let cx: u64 = std.f64.min(std.f64.max(sx / m, 0.0), lx.to_f64() - 1.0).to_u64()
+        let cy: u64 = std.f64.min(std.f64.max(sy / m, 0.0), ly.to_f64() - 1.0).to_u64()
+        let row: u64 = cy % native.raster.BAND
+        let at: u64 = row * lx + cx
+        w.bands[cy / native.raster.BAND].d[at] = w.bands[cy / native.raster.BAND].d[at] + p[c]
+    }
+    let least: f64 = 5e-3 * land
+    std.tasks.par_for_chunks_mut(mut w.bands, 4) { _i, mut bs => for i in 0..bs.len() { raise(mut bs[i].d, least) } }
+}
+
+fn raise(mut d: [f64], least: f64) { for i in 0..d.len() { d[i] = if d[i] > least { d[i] } else { least } } }
+
+/// One iteration of the free flow. Writes the moved points to copy `to`.
+fn step_free(mut w: World, q: Problem, it: u64, to: u64) -> u64 needs { std.tasks.Tasks } {
+    w.field.blur(w.bands, q.kernels[q.kernel_offs[it]..q.kernel_offs[it + 1]])
+    let mean: f64 = native.geom.sum(w.field.d) / w.field.d.len().to_f64()
+    w.field.solve(mean)
+    w.field.set_cells(mean)
+    advance(mut w, to)
+}
+
+/// One iteration with every state closed. The states are those of the last rasterize().
+fn step_closed(mut w: World, mut g: native.regions.Regions, q: Problem, it: u64, to: u64) -> u64 needs { std.tasks.Tasks } {
+    w.field.blur(w.bands, q.kernels[q.kernel_offs[it]..q.kernel_offs[it + 1]])
+    g.setup(w.bands, w.field.d)
+    g.solve(w.field.d)
+    g.set_cells(mut w.field, native.geom.sum(w.field.d) / w.field.d.len().to_f64(), q.taper)
+    advance(mut w, to)
+}
+
+/// The weights of the state stage: each county gets its share of its state's by land area.
+fn state_weights(area: [f64], p: [f64], state: [u64]) -> Vec<f64> {
+    let ps: Vec<f64> = []
+    let sa: Vec<f64> = []
+    for i in 0..p.len() {
+        while ps.len() <= state[i] { ps.push(0.0); sa.push(0.0) }
+        ps[state[i]] = ps[state[i]] + p[i]
+        sa[state[i]] = sa[state[i]] + area[i]
+    }
+    let out: Vec<f64> = []
+    for i in 0..p.len() { out.push(area[i] * (ps[state[i]] / sa[state[i]])) }
+    out
+}
+
+/// The anchored mode: states first, then counties inside their closed states, then a clean-up.
+fn run_anchored(mut w: World, mut q: Problem, base: [native.geom.Pt], base_offs: [u64], start: Start, mut log: Log, mut s1: native.io.Writer) needs { std.tasks.Tasks } {
+    let n: u64 = q.p.len()
+    if start.pts.is_empty() {
+        let shares: Vec<f64> = state_weights(map_areas(q.topo, base, base_offs, n), q.p, q.state)
+        rasterize(mut w, q.topo, shares, q.state)
+        for it in 0..q.states {
+            let steps: u64 = step_free(mut w, q, it, (w.cur + 1) % 3)
+            rasterize(mut w, q.topo, shares, q.state)
+            let _ = note(mut log, w.area, shares, steps)
+        }
+    } else {
+        let part_of: Vec<u64> = []
+        w.parts = native.geom.make_parts(start.offs, 6144, mut part_of)
+        q.topo.part_of = move part_of
+        load(mut w.parts, start)
+        w.cur = 0
+    }
+    let (pts, offs, keep) = gather(w.parts, w.cur)
+    s1.f64s(flat(pts))
+    s1.u64s(offs)
+    s1.u8s(keep)
+    rasterize(mut w, q.topo, q.p, q.state)
+    let g: native.regions.Regions = native.regions.Regions.new(w.field.lx, w.field.ly)
+    for it in q.states..q.states + q.main {
+        let steps: u64 = step_closed(mut w, mut g, q, it, (w.cur + 1) % 3)
+        rasterize(mut w, q.topo, q.p, q.state)
+        let _ = note(mut log, w.area, q.p, steps)
+    }
+    for it in q.states + q.main..q.states + q.main + q.clean {
+        let steps: u64 = step_free(mut w, q, it, (w.cur + 1) % 3)
+        rasterize(mut w, q.topo, q.p, q.state)
+        let _ = note(mut log, w.area, q.p, steps)
+    }
+}
+
+fn load(mut parts: Vec<native.geom.Part>, s: Start) {
+    for i in 0..parts.len() {
+        let (first, count) = (parts[i].first, parts[i].count)
+        for q in s.pts[s.offs[first]..s.offs[first + count]] { parts[i].copies[0].pts.push(q) }
+        for k in s.keep[s.offs[first]..s.offs[first + count]] { parts[i].copies[0].keep.push(k.to_u8()) }
+        for k in 1..count + 1 { parts[i].copies[0].offs.push(s.offs[first + k] - s.offs[first]) }
+    }
+}
+
+fn note(mut log: Log, area: [f64], p: [f64], steps: u64) -> f64 {
+    let e: native.geom.Errors = native.geom.errors(area, p)
+    log.hist.push(e.weighted)
+    log.hist.push(e.median)
+    log.steps.push(steps)
+    log.secs.push((std.perf.now_ns() - log.t0).to_f64() * 1e-9)
+    e.weighted
+}
+
+pub fn run(mut r: native.io.Reader, mut out: native.io.Writer) needs { std.tasks.Tasks, native.fft.Libm } fails { native.io.Bad } {
+    let log: Log = Log { hist: [], steps: [], secs: [], t0: std.perf.now_ns() }
+    let (q, xy, offs, init, start) = read(mut r)?
+    let n: u64 = q.p.len()
+
+    // Permanent vertices: the arcs cut to one map unit, the same for every map.
+    let part_of: Vec<u64> = []
+    let parts: Vec<native.geom.Part> = native.geom.make_parts(offs, 2048, mut part_of)
+    q.topo.part_of = move part_of
+    redensify(mut parts, 0, xy, offs, 1.0)
+    let (base, base_offs, _k) = gather(parts, 0)
+
+    // One frame for every map, so a map can start from another's vertices.
+    let (x0, y0, x1, y1) = (base[0].x, base[0].y, base[0].x, base[0].y)
+    for p in base {
+        x0 = std.f64.min(x0, p.x)
+        y0 = std.f64.min(y0, p.y)
+        x1 = std.f64.max(x1, p.x)
+        y1 = std.f64.max(y1, p.y)
+    }
+    let pad: f64 = 0.35 * std.f64.max(x1 - x0, y1 - y0)
+    let dx: f64 = x0 - pad
+    let dy: f64 = y0 - pad
+    let width: f64 = (x1 - x0) + 2.0 * pad
+    let height: f64 = (y1 - y0) + 2.0 * pad
+    let lx: u64 = q.lx
+    let ly: u64 = (lx.to_f64() * height / width + 0.5).floor().to_u64()
+    let cell: f64 = width / lx.to_f64()
+
+    if !init.is_empty() && init.len() != base.len() { fail native.io.Bad { what: "the starting map has different vertices" } }
+    let g: Vec<native.geom.Pt> = Vec.with_capacity<native.geom.Pt>(base.len())
+    for p in if init.is_empty() { base } else { init } { g.push(native.geom.Pt { x: (p.x - dx) / cell, y: (p.y - dy) / cell }) }
+    redensify(mut parts, 0, g, base_offs, 0.5)
+
+    let w: World = World {
+        parts: move parts, cur: 0, area: [], shapes: native.raster.make_shapes(n, COUNTIES),
+        bands: native.raster.make_bands(lx, ly, n), field: native.flow.Field.new(lx, ly),
+    }
+    let best: u64 = 3
+    let best_err: f64 = std.f64.INFINITY
+    let s1: native.io.Writer = native.io.Writer.new()
+    if q.free {
+        rasterize(mut w, q.topo, q.p, q.state)
+        for it in 0..q.main {
+            // write to a copy that holds neither the current map nor the best one
+            let to: u64 = 0
+            while to == w.cur || to == best { to += 1 }
+            let steps: u64 = step_free(mut w, q, it, to)
+            rasterize(mut w, q.topo, q.p, q.state)
+            let err: f64 = note(mut log, w.area, q.p, steps)
+            if q.keep_best && err < best_err { best_err = err; best = w.cur }
+        }
+        if q.keep_best && best < 3 { w.cur = best }
+    } else {
+        run_anchored(mut w, mut q, base, base_offs, start, mut log, mut s1)
+    }
+
+    // Back to map units.
+    let (last, last_offs, keep) = gather(w.parts, w.cur)
+    let moved: Vec<native.geom.Pt> = Vec.with_capacity<native.geom.Pt>(last.len())
+    for p in last { moved.push(native.geom.Pt { x: p.x * cell + dx, y: p.y * cell + dy }) }
+    let area: Vec<f64> = map_areas(q.topo, moved, last_offs, n)
+    let e: native.geom.Errors = native.geom.errors(area, q.p)
+    let kept: Vec<f32> = []
+    for i in 0..moved.len() { if keep[i] == 1 { kept.push(moved[i].x.to_f32()); kept.push(moved[i].y.to_f32()) } }
+    let err32: Vec<f32> = []
+    for v in e.e { err32.push(v.to_f32()) }
+    out.f64s(flat(base))
+    out.u64s(base_offs)
+    out.f32s(kept)
+    out.f32s(err32)
+    out.f64s(log.hist)
+    out.u64s(log.steps)
+    out.f64s(log.secs)
+    out.f64s([best_err, e.weighted, e.median])
+    out.append(s1)
+}
+
+fn map_areas(t: native.geom.Topo, pts: [native.geom.Pt], offs: [u64], n: u64) -> Vec<f64> needs { std.tasks.Tasks } {
+    let part_of: Vec<u64> = []
+    let parts: Vec<native.geom.Part> = native.geom.make_parts(offs, 8192, mut part_of)
+    std.tasks.par_for_chunks_mut(mut parts, 1) { _i, mut ps =>
+        let (first, count) = (ps[0].first, ps[0].count)
+        for q in pts[offs[first]..offs[first + count]] { ps[0].copies[0].pts.push(q) }
+        for k in 1..count + 1 { ps[0].copies[0].offs.push(offs[first + k] - offs[first]) }
+    }
+    let same: native.geom.Topo = native.geom.Topo { ring_offs: t.ring_offs.clone(), ref_offs: t.ref_offs.clone(), refs: t.refs.clone(), part_of: move part_of }
+    let shapes: Vec<native.raster.Shapes> = native.raster.make_shapes(n, COUNTIES)
+    std.tasks.par_for_chunks_mut(mut shapes, 1) { _i, mut s => s[0].trace(same, parts, 0, false) }
+    let out: Vec<f64> = []
+    for s in shapes { for a in s.area { out.push(a) } }
+    out
+}
