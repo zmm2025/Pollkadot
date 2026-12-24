@@ -198,46 +198,37 @@ function noShadow() {
   ctx.shadowColor = 'transparent';
   ctx.shadowBlur = 0;
 }
-function expandedPath(E2, skip) {
+// One path with the rings of every county that isn't skipped. Points closer than `tol` to the last one kept are dropped.
+function countiesPath(E2, skip, tol) {
   const P = new Path2D();
   for (let i = 0; i < NC; i++) {
-    if (skip && skip(i)) continue;
-    for (const r of countyRing[i]) {
-      const s = ringStart[r],
-        e = ringStart[r + 1];
-      P.moveTo(E2[2 * s], E2[2 * s + 1]);
-      for (let k = s + 1; k < e; k++) P.lineTo(E2[2 * k], E2[2 * k + 1]);
-      P.closePath();
-    }
-  }
-  return P;
-}
-const OTOL = 0.3; // map units (~0.4 px at full view): outlines are guides, so tiny wiggles are dropped
-function decimatedPath(E2, skip) {
-  const P = new Path2D();
-  for (let i = 0; i < NC; i++) {
-    if (skip && skip(i)) continue;
+    if (skip(i)) continue;
+    // Chrome measures the whole path on every closePath, so closing thousands of rings in one path freezes the page.
+    // Each county is closed in a path of its own instead; the result is the same.
+    const Q = new Path2D();
     for (const r of countyRing[i]) {
       const s = ringStart[r],
         e = ringStart[r + 1];
       let lx = E2[2 * s],
         ly = E2[2 * s + 1];
-      P.moveTo(lx, ly);
-      let n = 0;
+      Q.moveTo(lx, ly);
       for (let k = s + 1; k < e; k++) {
         const x = E2[2 * k],
           y = E2[2 * k + 1];
-        if (Math.abs(x - lx) + Math.abs(y - ly) < OTOL) continue;
-        P.lineTo(x, y);
+        if (Math.abs(x - lx) + Math.abs(y - ly) < tol) continue;
+        Q.lineTo(x, y);
         lx = x;
         ly = y;
-        n++;
       }
-      P.closePath();
+      Q.closePath();
     }
+    P.addPath(Q);
   }
   return P;
 }
+const expandedPath = (E2, skip) => countiesPath(E2, skip, 0);
+const OTOL = 0.3; // map units (~0.4 px at full view): outlines are guides, so tiny wiggles are dropped
+const decimatedPath = (E2, skip) => countiesPath(E2, skip, OTOL);
 function outlinePath(o) {
   // cached per outline object (static shapes)
   if (o.path && o.pathHl === app.hl && o.pathVis === scene.vis) return o.path;
