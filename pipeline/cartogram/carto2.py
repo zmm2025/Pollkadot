@@ -17,7 +17,8 @@ Modes
 Options
   --init file.npz  start from another cartogram's vertex positions (warm start)
   --jobs file      make many maps in one run: one "weights.csv out.npz [options]" per line,
-                   which goes much faster than one run each. --out-dir puts them elsewhere.
+                   which goes much faster than one run each. --out-dir puts them elsewhere, and then
+                   they still start from the maps at the paths in the file.
                    Other options next to --jobs hold for every line that doesn't set them.
 usage: carto2.py topo.pkl weights.csv out.npz --mode free|staged|anchored [--init X.npz] [--iters N] [--grid G]
        carto2.py topo.pkl --jobs pipeline/cartogram/maps.txt [--out-dir DIR]
