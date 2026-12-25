@@ -44,23 +44,32 @@ npm run test:wasm    # see below
 
 ### Speed
 
-Median time from one drawn frame of a transition to the next, in Chrome with a GPU. "Slow phone" is a phone-sized page on the same PC with everything slowed to a quarter of its speed: Chrome slows the page, and the workers draw every frame four times.
+Median time from one drawn frame to the next, before → after, in Chrome with a GPU. "Slow phone" is a phone-sized page on the same PC with everything slowed to a quarter of its speed: Chrome slows the page, and the workers draw every frame four times.
 
-| Transition | Desktop | Slow phone |
-| --- | --- | --- |
-| Packed circles, population to GDP | 8.2 → 6.8 ms | 32 → 18 ms |
-| Packed circles to circles in place | 14 → 9.6 ms | 40 → 20 ms |
-| Packed circles to contiguous | 31 → 13 ms | 101 → 32 ms |
-| The same with land outlines | 473 → 19 ms | 2,035 → 60 ms |
-| Contiguous, population to GDP | 30 → 12 ms | 116 → 33 ms |
-| The same with land outlines | 486 → 19 ms | 2,037 → 62 ms |
-| Contiguous, vote share to winner | 34 → 12 ms | 117 → 33 ms |
+| Transition                         | Desktop      | Slow phone    |
+| ---------------------------------- | ------------ | ------------- |
+| Packed circles, population to GDP  | 7.0 → 6.9 ms | 29 → 14.5 ms  |
+| Packed circles to circles in place | 16 → 10 ms   | 44 → 18 ms    |
+| Packed circles to contiguous       | 32 → 7.7 ms  | 119 → 28 ms   |
+| The same with land outlines        | 446 → 12 ms  | 1,942 → 38 ms |
+| Contiguous, population to GDP      | 30 → 7.8 ms  | 157 → 32 ms   |
+| The same with land outlines        | 560 → 14 ms  | 1,224 → 37 ms |
+| Contiguous, vote share to winner   | 32 → 8.2 ms  | 130 → 33 ms   |
 
-The page also stalled when a transition ended, because the still map was drawn in one go: with land outlines for about 450 ms on desktop and 2 s on the slow phone, now 20 ms and 53 to 85 ms.
+The page also stalled when a transition ended, because the still map was drawn in one go. With land outlines, the longest wait for a frame there went from 443 to 555 ms on desktop to 21 to 31 ms, and from 1.2 to 1.9 s on the slow phone to 75 to 83 ms.
 
-These are medians of 2 runs with old and new taking turns, on a busy PC (Ryzen 5 5600X). They're from commit `0138a04`. After it, the kernel itself got faster: filling the counties of a desktop frame went from 15.1 to 9.9 ms on one thread, and land outlines from 13.8 to 10.9 ms.
+| Slow phone                  | Circles in place | Contiguous   | Contiguous, land outlines |
+| --------------------------- | ---------------- | ------------ | ------------------------- |
+| Dragging                    | 16 → 6.8 ms      | 6.9 → 6.9 ms | 7.0 → 7.0 ms              |
+| Dragging, zoomed in 4 times | 31 → 7.7 ms      | 7.1 → 7.0 ms | 9.9 → 10 ms               |
+| Zooming                     | 14 → 7.2 ms      | 7.0 → 7.0 ms | 9.3 → 9.0 ms              |
+| Hovering over the map       | 11 → 6.7 ms      | 20 → 18 ms   | 17 → 17 ms                |
+| Moving along the curve      | 46 → 22 ms       | 74 → 39 ms   | 94 → 40 ms                |
+| Picking a state             | 38 → 19 ms       | 110 → 23 ms  | 226 → 28 ms               |
 
-Dragging, zooming, hovering, the curve and picking a state were compared on the slow phone and on desktop too, in quick runs of 1 to 3 rounds. None of them draws frames more slowly than before. After some zooms, drawing the sharp map takes one longer frame than it did (14 to 21 ms instead of 7 to 14 ms).
+Packed circles drag and zoom at 7 ms, before and after. Hovering over them went from 14 to 9.4 ms, moving along the curve from 42 to 18 ms and picking a state from 31 to 14 ms.
+
+Old and new took turns on a busy PC (Ryzen 5 5600X). The desktop and dragging numbers are medians of 2 runs, the others are from 1. The screen refreshes every 6.9 ms, so nothing can be faster than that.
 
 ### What didn't help
 
@@ -82,11 +91,11 @@ Dragging, zooming, hovering, the curve and picking a state were compared on the 
 
 `pipeline/native/` holds the slow steps of the data build as one program. Python still reads the inputs and writes the output files, and hands the arrays over in between.
 
-| Step | Called by | Blood source |
-| --- | --- | --- |
-| Contiguous cartograms: the whole solver | `carto2.py` | `carto`, `geom`, `raster`, `flow`, `fft`, `dd`, `regions` |
-| Circle packing | `dorling.py`, `build_circles.py` | `circles`, `kdtree` |
-| Outline simplification | `simplify.py`, `build_data.py`, `build_data2.py` | `simplify` |
+| Step                                    | Called by                                        | Blood source                                              |
+| --------------------------------------- | ------------------------------------------------ | --------------------------------------------------------- |
+| Contiguous cartograms: the whole solver | `carto2.py`                                      | `carto`, `geom`, `raster`, `flow`, `fft`, `dd`, `regions` |
+| Circle packing                          | `dorling.py`, `build_circles.py`                 | `circles`, `kdtree`                                       |
+| Outline simplification                  | `simplify.py`, `build_data.py`, `build_data2.py` | `simplify`                                                |
 
 `build_data2.py` also compresses its 120 files in parallel. That's still Python's own zlib, so the files stay the same.
 
@@ -125,14 +134,14 @@ Bit-identical takes more than the same formulas. Sums follow numpy's pairwise or
 
 Each time covers a whole command, including Python's start-up and reading and writing the files.
 
-| Step | Python | With Blood | Processor time |
-| --- | --- | --- | --- |
-| One contiguous map, 6 iterations | 174 s | 11 s | 82 s → 3.1 s |
-| One circle layout | 71 s | 18 s | 32 s → 2.7 s |
-| `build_data.py` | 67 s | 7.9 s | 32 s → 3.2 s |
-| `build_data2.py` (120 files) | 254 s | 19 s | 117 s → 6.4 s |
-| All 58 contiguous maps | not run, almost 3 hours or more | 165 s | 335 s with Blood |
-| All 59 circle layouts | not run, about 70 minutes | 51 s | 101 s with Blood |
+| Step                             | Python                          | With Blood | Processor time   |
+| -------------------------------- | ------------------------------- | ---------- | ---------------- |
+| One contiguous map, 6 iterations | 174 s                           | 11 s       | 82 s → 3.1 s     |
+| One circle layout                | 71 s                            | 18 s       | 32 s → 2.7 s     |
+| `build_data.py`                  | 67 s                            | 7.9 s      | 32 s → 3.2 s     |
+| `build_data2.py` (120 files)     | 254 s                           | 19 s       | 117 s → 6.4 s    |
+| All 58 contiguous maps           | not run, almost 3 hours or more | 165 s      | 335 s with Blood |
+| All 59 circle layouts            | not run, about 70 minutes       | 51 s       | 101 s with Blood |
 
 These are single runs on a busy PC (Ryzen 5 5600X, 6 cores), where other programs used 91–97% of the processor, or 74–79% for the last two rows. Clock times would be shorter on a quiet PC. Processor time depends less on that, so it's the fairer comparison: 10 to 26 times less. The two estimates multiply the time of the single map or layout above, and most maps take more iterations than that one.
 
