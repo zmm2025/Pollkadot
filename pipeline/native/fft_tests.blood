@@ -16,12 +16,14 @@ fn slowly(x: [f64], back: bool) -> Vec<f64> needs { Libm } {
     out
 }
 
-test "every kind of length agrees with the definition of the transform" {
+test "lengths of both kinds agree with the definition, others are refused" {
     provide { Libm } {
-        for n in [64u64, 23, 30] {
+        for n in [186u64, 512, 23, 0] { assert try { let _ = Plan.new(n)?; false } catch { native.io.Bad { .. } => true } }
+        // a power of 4, and primes that take Bluestein's route
+        for n in [64u64, 137, 743] {
             let x: Vec<f64> = []
             for i in 0..n { x.push((i * i % 17).to_f64() - 6.5) }
-            let p: Plan = Plan.new(n)
+            let p: Plan = Plan.new(n)?
             let s: Scratch = p.scratch()
             for back in [false, true] {
                 let c: Vec<simd<f64, 4>> = []

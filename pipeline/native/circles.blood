@@ -115,7 +115,7 @@ fn moved(x: [f64], y: [f64], ax: [f64], ay: [f64]) -> f64 {
 
 /// Notes both pushes of every overlapping pair. Pairs whose squared distance is over limit don't count.
 ///
-/// key holds the pair's indexes for now. The top bits put pushes in the original's four groups:
+/// key holds the pair's indexes for now, 16 bits each. The top bits put pushes in the original's four groups:
 /// on the first circle of a tree pair or a ball pair, then on the second.
 fn find(pairs: [Pair], kind: List, l: Layout, mass: [f64], limit: f64, mut out: Vec<Push>) {
     let x: [f64] = l.x
@@ -324,6 +324,7 @@ pub fn run(mut r: native.io.Reader, mut out: native.io.Writer) needs { std.tasks
     let radii: Vec<f64> = r.f64s()?
     let n: u64 = o[0]
     if hx.len() != n || hy.len() != n || radii.len() != n * o[1] || f.len() != o[1] + 1 { fail native.io.Bad { what: "circle counts don't match" } }
+    if n == 0 || n > 0xffff { fail native.io.Bad { what: "1 to 65535 circles fit, not $n" } }
     let ls: Vec<Layout> = []
     for k in 0..o[1] {
         let l: Layout = Layout { r: Vec.with_capacity<f64>(n), x: [], y: [], usual: f[k + 1], rounds: 0 }

@@ -36,7 +36,8 @@ pub struct Field {
     cell: Vec<simd<f64, 4>>
 }
 
-pub fn Field.new(lx: u64, ly: u64) -> Field needs { native.fft.Libm } {
+/// Fails for a grid whose transform would not be exact.
+pub fn Field.new(lx: u64, ly: u64) -> Field needs { native.fft.Libm } fails { native.io.Bad } {
     let pi: f64 = 3.141592653589793
     let kx2: Vec<f64> = []
     let ky2: Vec<f64> = []
@@ -46,7 +47,7 @@ pub fn Field.new(lx: u64, ly: u64) -> Field needs { native.fft.Libm } {
     let gy: u64 = (ly + 3) / 4
     let zero: simd<f64, 4> = splat(0.0)
     Field {
-        lx, ly, stride: lx + 2, across: native.fft.Plan.new(lx), down: native.fft.Plan.new(ly), kx2: move kx2, ky2: move ky2,
+        lx, ly, stride: lx + 2, across: native.fft.Plan.new(lx)?, down: native.fft.Plan.new(ly)?, kx2: move kx2, ky2: move ky2,
         d: Vec.filled<f64>(lx * ly, 0.0), cols: Vec.filled<simd<f64, 4>>(gx * ly, zero), rows: Vec.filled<simd<f64, 4>>(gy * lx, zero),
         psi: Vec.filled<f64>(lx * ly, 0.0), cell: Vec.filled<simd<f64, 4>>((lx + 2) * (ly + 2), zero),
     }

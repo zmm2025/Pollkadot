@@ -330,6 +330,7 @@ pub fn run(mut r: native.io.Reader, mut out: native.io.Writer) needs { std.tasks
     let lx: u64 = q.lx
     let ly: u64 = (lx.to_f64() * height / width + 0.5).floor().to_u64()
     let cell: f64 = width / lx.to_f64()
+    let field: native.flow.Field = native.flow.Field.new(lx, ly)?
 
     if !init.is_empty() && init.len() != base.len() { fail native.io.Bad { what: "the starting map has different vertices" } }
     let g: Vec<native.geom.Pt> = Vec.with_capacity<native.geom.Pt>(base.len())
@@ -338,7 +339,7 @@ pub fn run(mut r: native.io.Reader, mut out: native.io.Writer) needs { std.tasks
 
     let w: World = World {
         parts: move parts, cur: 0, area: [], shapes: native.raster.make_shapes(n, COUNTIES),
-        bands: native.raster.make_bands(lx, ly, n), field: native.flow.Field.new(lx, ly),
+        bands: native.raster.make_bands(lx, ly, n), field: move field,
         spent: Vec.filled<f64>(6, 0.0), clock: 0,
     }
     let best: u64 = 3

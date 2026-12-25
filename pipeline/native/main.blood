@@ -31,7 +31,7 @@ fn dct_probe(mut r: native.io.Reader, mut w: native.io.Writer) needs { native.ff
     let kind: Vec<u64> = r.u64s()?
     let xs: Vec<f64> = r.f64s()?
     let n: u64 = xs.len() / 4
-    let p: native.fft.Plan = native.fft.Plan.new(n)
+    let p: native.fft.Plan = native.fft.Plan.new(n)?
     let s: native.fft.Scratch = p.scratch()
     let c: Vec<simd<f64, 4>> = []
     for i in 0..n { c.push(std.simd.f64x4.load_slice(xs, i * 4)) }

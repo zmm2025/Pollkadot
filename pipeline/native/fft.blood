@@ -4,8 +4,7 @@
 /// library is ducc0): the same factors, passes, twiddle tables and Bluestein convolution, so
 /// the results carry the same bits. That holds for lengths that are powers of 4 and for prime
 /// lengths from 137 up whose Bluestein size has only the factors 3, 5 and 11, which covers the
-/// pipeline's 1024 x 743 grid. Any other length uses a direct cosine sum, which is accurate
-/// but not bit-identical to scipy.
+/// pipeline's 1024 x 743 grid. Any other length is refused, and the caller uses scipy instead.
 namespace native.fft
 
 @derive(Copy)
@@ -577,7 +576,6 @@ fn radb4(p: RPass, cc: [simd<f64, 4>], mut ch: [simd<f64, 4>]) {
 enum Kind {
     Radix4 { passes: Vec<RPass> }
     Bluestein { plan: Blue }
-    Direct { cos: Vec<f64> }
 }
 
 pub struct Plan { n: u64, kind: Kind, twiddle: Vec<f64> }
@@ -594,9 +592,9 @@ fn is_prime(n: u64) -> bool {
     n > 1
 }
 
-fn pick_kind(n: u64) -> Kind needs { Libm } {
+fn pick_kind(n: u64) -> Kind needs { Libm } fails { native.io.Bad } {
     let r: u64 = n
-    while r % 4 == 0 { r /= 4 }
+    while r > 0 && r % 4 == 0 { r /= 4 }
     if r == 1 && n >= 16 && n <= 10000 {
         let roots: Roots = Roots.new(n)
         let passes: Vec<RPass> = []
@@ -611,22 +609,17 @@ fn pick_kind(n: u64) -> Kind needs { Libm } {
         let plan: Option<Blue> = Blue.new(n)
         if move plan is .Some(p) { return .Bluestein(move p) }
     }
-    // cos(pi j / (2 n)) for one full period
-    let roots: Roots = Roots.new(4 * n)
-    let cos: Vec<f64> = []
-    for j in 0..4 * n { cos.push(roots.at(j).r) }
-    .Direct(move cos)
+    fail native.io.Bad { what: "no exact cosine transform for a grid side of $n cells" }
 }
 
-pub fn Plan.new(n: u64) -> Plan needs { Libm } {
+/// Fails for a length that can't reproduce scipy's bits.
+pub fn Plan.new(n: u64) -> Plan needs { Libm } fails { native.io.Bad } {
+    let kind: Kind = pick_kind(n)?
     let tw: Roots = Roots.new(4 * n)
     let twiddle: Vec<f64> = []
     for i in 0..n { twiddle.push(tw.at(i + 1).r) }
-    Plan { n, kind: pick_kind(n), twiddle }
+    Plan { n, kind: move kind, twiddle }
 }
-
-/// Whether this length reproduces scipy's bits.
-pub fn Plan.exact(p: Plan) -> bool { !(p.kind is .Direct(_)) }
 
 pub fn Plan.scratch(p: Plan) -> Scratch {
     let zero: C = C { r: splat(0.0), i: splat(0.0) }
@@ -659,7 +652,6 @@ fn real_bwd(p: Plan, mut c: [simd<f64, 4>], mut s: Scratch, fct: f64) {
             b.run(mut s.a, mut s.b, false)
             for m in 0..n { c[m] = s.a[m].r * f }
         }
-        .Direct(_) => {}
     }
 }
 
@@ -687,7 +679,6 @@ fn real_fwd(p: Plan, mut c: [simd<f64, 4>], mut s: Scratch, fct: f64) {
                 c[2 * m] = s.a[m].i * f
             }
         }
-        .Direct(_) => {}
     }
 }
 
@@ -695,7 +686,6 @@ fn real_fwd(p: Plan, mut c: [simd<f64, 4>], mut s: Scratch, fct: f64) {
 pub fn Plan.dct2(p: Plan, mut c: [simd<f64, 4>], mut s: Scratch, fct: f64) {
     let n: u64 = p.n
     let r2: f64 = 1.414213562373095048801688724209698
-    if p.kind is .Direct(cos) { direct2(cos, n, mut c, mut s.v, fct); return }
     let tw: [f64] = p.twiddle
     let two: simd<f64, 4> = splat(2.0)
     let half: simd<f64, 4> = splat(0.5)
@@ -729,7 +719,6 @@ pub fn Plan.dct2(p: Plan, mut c: [simd<f64, 4>], mut s: Scratch, fct: f64) {
 pub fn Plan.dct3(p: Plan, mut c: [simd<f64, 4>], mut s: Scratch, fct: f64) {
     let n: u64 = p.n
     let r2: f64 = 1.414213562373095048801688724209698
-    if p.kind is .Direct(cos) { direct3(cos, n, mut c, mut s.v, fct); return }
     let tw: [f64] = p.twiddle
     c[0] = c[0] * splat(r2)
     let ns2: u64 = (n + 1) / 2
@@ -751,34 +740,4 @@ pub fn Plan.dct3(p: Plan, mut c: [simd<f64, 4>], mut s: Scratch, fct: f64) {
         c[k + 1] = t + c[k + 1]
         k += 2
     }
-}
-
-// fct carries scipy's unnormalised factor of 2 per axis, so the direct sums use it the same way.
-fn direct2(cos: [f64], n: u64, mut c: [simd<f64, 4>], mut v: [simd<f64, 4>], fct: f64) {
-    for k in 0..n {
-        let acc: simd<f64, 4> = splat(0.0)
-        let j: u64 = k
-        for i in 0..n {
-            acc = acc + c[i] * splat(cos[j])
-            j += 2 * k
-            if j >= 4 * n { j -= 4 * n }
-        }
-        v[k] = acc * splat(2.0 * fct)
-    }
-    v[0] = v[0] * splat(0.5f64.sqrt())
-    for k in 0..n { c[k] = v[k] }
-}
-
-fn direct3(cos: [f64], n: u64, mut c: [simd<f64, 4>], mut v: [simd<f64, 4>], fct: f64) {
-    for i in 0..n {
-        let acc: simd<f64, 4> = c[0] * splat(0.5f64.sqrt())
-        let j: u64 = 0
-        for k in 1..n {
-            j += 2 * i + 1
-            while j >= 4 * n { j -= 4 * n }
-            acc = acc + c[k] * splat(cos[j])
-        }
-        v[i] = acc * splat(2.0 * fct)
-    }
-    for i in 0..n { c[i] = v[i] }
 }
