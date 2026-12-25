@@ -1,13 +1,19 @@
 """Compares the compiled pipeline steps (pipeline/native) with the original Python on real inputs.
 
   python -P pipeline/tests/native_check.py            a few minutes: short runs of every step
-  python -P pipeline/tests/native_check.py --all      also remakes every map and layout in data/ that the
-                                                      Python reproduces, and compares the files byte for byte
+  python -P pipeline/tests/native_check.py --all      also remakes every map and layout in data/ that the current
+                                                      code can, and compares them: every bit, or for the maps
+                                                      made with --mode staged, to 0.0001 map units
   python -P pipeline/tests/native_check.py --python METRIC_KEY ...
                                                       also solves these maps and layouts in Python at full
                                                       length (minutes each), for example ev_2016
 
-Everything goes to build/native-check/. Nothing under data/ is touched. Exits with 1 on any mismatch.
+A step that quietly ran in Python counts as a mismatch. Everything goes to build/native-check/, and nothing
+under data/ is touched. Exits with 1 on any mismatch. The order of --jobs has its own check, jobs_check.py.
+
+"Every bit" was tested on Windows 11 with Python 3.14, numpy 2.5.5, scipy 1.18.1 and Pillow 13.0.0. The compiled
+steps copy how that scipy orders its nearest-neighbour pairs and rounds its cosine transforms. A scipy built
+with another C++ library, such as the one for macOS, may do either differently, and this check would show it.
 """
 import argparse, csv, filecmp, glob, json, os, shutil, subprocess, sys, time
 import numpy as np
@@ -17,15 +23,26 @@ import native
 ap = argparse.ArgumentParser(); ap.add_argument('--all', action='store_true'); ap.add_argument('--python', nargs='+', default=[])
 args = ap.parse_args(); OUT = 'build/native-check'; TOPO = 'data/geometry/topo_s.pkl'
 exe = native.program()
-if exe is None: sys.exit('The compiled program is missing. Build it with python -P pipeline/native/build.py')
+if exe is None: sys.exit('There is no up-to-date compiled program to check. Build it with python -P pipeline/native/build.py')
 bad = []; T0 = time.time(); shutil.rmtree(OUT, ignore_errors=True); os.makedirs(OUT)
 
 def report(name, ok, note=''):
     if not ok: bad.append(name)
     print(f'{time.time()-T0:5.0f}s {"ok  " if ok else "FAIL"} {name}{": " + note if note else ""}', flush=True)
 
+real_run = native.run; ran = []
+def watched(*a, **k):
+    out = real_run(*a, **k); ran.append(out is not None); return out
+native.run = watched   # dorling and simplify call it through the module
+def natively(work):
+    """Does work() with the compiled program. Returns its result and whether the program really did it."""
+    os.environ['POLLKADOT_NATIVE'] = exe; ran.clear(); out = work(); return out, bool(ran) and all(ran)
+def in_python(work):
+    os.environ['POLLKADOT_NATIVE'] = '0'; return work()
+
 def carto(options, use_native):
-    """Runs carto2.py as a user would. A silent switch to Python would make the check pointless."""
+    """Runs carto2.py as a user would. Returns the seconds it took, or None if it failed or if the
+    compiled program was asked for but Python did the work."""
     env = {**os.environ, 'POLLKADOT_NATIVE': exe if use_native else '0', 'PYTHONUTF8': '1'}; t = time.time()
     r = subprocess.run([sys.executable, '-P', 'pipeline/cartogram/carto2.py', TOPO, *options], env=env, capture_output=True, text=True, encoding='utf-8')
     if r.returncode or 'using Python instead' in r.stderr: print(r.stdout + r.stderr); return None
@@ -45,17 +62,32 @@ rng = np.random.default_rng(1)
 for n in (1024, 743):
     x = rng.normal(size=(n, 4)); one = int(np.float64(1.0).view('<u8'))   # scale 1, as two halves of its bits
     for kind, scipys, norm in ((2, dct, 'backward'), (3, idct, 'forward')):
-        y = native.run('dct', [native.ints([kind, one >> 32, one & 0xffffffff]), native.floats(x)])[0].reshape(n, 4)
-        report(f'cosine transform {scipys.__name__}, length {n}', np.array_equal(y, scipys(x, norm=norm, orthogonalize=True, axis=0)), 'every bit')
+        y = native.run('dct', [native.ints([kind, one >> 32, one & 0xffffffff]), native.floats(x)])
+        report(f'cosine transform {scipys.__name__}, length {n}', y is not None and np.array_equal(y[0].reshape(n, 4), scipys(x, norm=norm, orthogonalize=True, axis=0)), 'every bit')
 
-# ---------- solver: the smaller grid keeps Python quick, but its transform isn't bit-exact ----------
-small = ['--grid', '256', '--s1iters', '1', '--s3iters', '1', '--iters', '1']
-for name, options, move, slip in (('free', ['--init', 'data/cartograms/contig_pop_2008.npz', '--keep-best', '--iters', '2'], 1e-4, 1e-8),
-                                  ('staged', [], 1e-4, 1e-8), ('anchored', [], 0.05, 1e-3)):
-    files = [f'{OUT}/{name}_{who}.npz' for who in ('python', 'native')]
-    secs = [carto([weights('pop', '2006'), f, '--mode', name, *small, *options], k == 1) for k, f in enumerate(files)]
-    if None in secs: report(f'solver, {name}', False, 'did not run'); continue
-    compare(f'solver, {name}, small grid', *files, move, slip)
+# ---------- solver, on the full grid: the compiled one refuses any other ----------
+START = 'data/cartograms/contig_pop_2008.npz'
+def both(name, options, move=0.0, slip=0.0, prepare=lambda file: None):
+    files = [f'{OUT}/{name}_{who}.npz' for who in ('python', 'native')]; secs = []
+    for k, f in enumerate(files): prepare(f); secs.append(carto([weights('pop', '2006'), f, *options], k == 1))
+    if None in secs: report(f'solver, {name}', False, 'did not run'); return
+    compare(f'solver, {name} ({secs[0]:.0f} s in Python, {secs[1]:.1f} s native)', *files, move, slip)
+both('free', ['--mode', 'free', '--init', START, '--iters', '1', '--keep-best'])
+both('staged', ['--mode', 'staged', '--s1iters', '1', '--iters', '1', '--s3iters', '0'])
+# anchored: both go on from the same finished state stage. The two linear solves take different routes to the
+# same tolerance, so this can't match every bit: 6.1e-5 map units and 5.1e-8 when it was written.
+made = f'{OUT}/states.npz'
+if carto([weights('pop', '2006'), made, '--mode', 'anchored', '--s1iters', '3', '--iters', '0', '--s3iters', '0'], True) is None: report('solver, anchored', False, 'did not run')
+else: both('anchored', ['--mode', 'anchored', '--iters', '1', '--s3iters', '0'], 2e-4, 2e-7,
+           lambda f: shutil.copy(made.replace('.npz', '_s1.npy'), f.replace('.npz', '_s1.npy')))
+# another grid has to end up in Python, and say so
+r = subprocess.run([sys.executable, '-P', '-c', """if True:
+    import sys; sys.path.insert(0, 'pipeline/cartogram')
+    import native, numpy as np, pickle
+    T = pickle.load(open(sys.argv[1], 'rb')); n = len(T['ids'])
+    print(native.cartogram(T, np.ones(n), np.zeros(n, int), [1.0], [0, 1, 0], grid=256, anchored=False, keep_best=False, taper=3.0))""", TOPO],
+    env={**os.environ, 'POLLKADOT_NATIVE': exe}, capture_output=True, text=True)
+report('other grids are left to Python', r.stdout.strip() == 'None' and 'no exact cosine transform' in r.stderr, r.stderr.strip())
 
 def jobs(want):
     """Lines of maps.txt whose name is in want."""
@@ -86,30 +118,29 @@ def job(name):
     metric, key = name.split('_', 1)
     if metric == 'land': return dl.AREA, scales['land']
     d = {r['fips']: float(r['pop']) for r in csv.DictReader(open(weights(metric, key)))}; return np.array([d.get(f, 0.0) for f in dl.T['ids']]), scales[metric]
-def pack(names, iters, use_native):
-    os.environ['POLLKADOT_NATIVE'] = exe if use_native else '0'
-    return [np.stack(z) for z in dl.layouts([job(n) for n in names], iters=iters)]
-some = ['pop_2010', 'gdp_2024']
-for name, a, b in zip(some, pack(some, 100, False), pack(some, 100, True)): report(f'circles {name}, 100 rounds', np.array_equal(a, b), 'every bit')
-names = MAPS + ['land_all'] if args.all else ['pop_2006', 'land_all']
-for name, z in zip(names, pack(names, 2500, True)):
-    report(f'circles {name} against data/', np.array_equal(z.astype(np.float32), np.load(f'data/circles/circ_{name}.npy')), 'every bit')
+def pack(names, iters): return [np.stack(z) for z in dl.layouts([job(n) for n in names], iters=iters)]
+some = ['pop_2010', 'gdp_2024']; fast, ok = natively(lambda: pack(some, 100))
+for name, a, b in zip(some, in_python(lambda: pack(some, 100)), fast): report(f'circles {name}, 100 rounds', ok and np.array_equal(a, b), 'every bit' if ok else 'did not run')
+names = MAPS + ['land_all'] if args.all else ['pop_2006', 'land_all']; fast, ok = natively(lambda: pack(names, 2500))
+for name, z in zip(names, fast):
+    report(f'circles {name} against data/', ok and np.array_equal(z.astype(np.float32), np.load(f'data/circles/circ_{name}.npy')), 'every bit' if ok else 'did not run')
 
 # ---------- outlines ----------
 from simplify import dp_keep
 b = np.load('data/cartograms/base.npz'); offs = b['base_offs']
 maps = [b['base_xy'], np.load('data/cartograms/contig_gdp_2024.npz')['xy'], np.load('data/cartograms/contig_pop_2008.npz')['xy']]
-os.environ['POLLKADOT_NATIVE'] = exe; fast = dp_keep(offs, maps, 0.12); os.environ['POLLKADOT_NATIVE'] = '0'
-report('simplified outlines', np.array_equal(fast, dp_keep(offs, maps, 0.12)), f'{int(fast.sum())} of {len(fast)} points kept by both')
+fast, ok = natively(lambda: dp_keep(offs, maps, 0.12)); slow = in_python(lambda: dp_keep(offs, maps, 0.12))
+report('simplified outlines', ok and np.array_equal(fast, slow), f'{int(fast.sum())} of {len(fast)} points kept by both' if ok else 'did not run')
 
 # ---------- full-length Python runs ----------
 for name in args.python:
-    os.environ.pop('POLLKADOT_NATIVE', None); metric, key = name.split('_', 1); w = jobs([name])
+    w = jobs([name])
     if w:
         files = [f'{OUT}/full_{who}_{name}.npz' for who in ('python', 'native')]
         secs = [carto([w[0][0], f, *w[0][2:]], k == 1) for k, f in enumerate(files)]
         if None in secs: report(f'map {name}, full length', False, 'did not run')
         else: compare(f'map {name}, full length ({secs[0]:.0f} s in Python, {secs[1]:.1f} s native)', *files)
-    a, c = pack([name], 2500, False)[0], pack([name], 2500, True)[0]; report(f'circles {name}, full length', np.array_equal(a, c), 'every bit')
+    slow = in_python(lambda: pack([name], 2500)); fast, ok = natively(lambda: pack([name], 2500))
+    report(f'circles {name}, full length', ok and np.array_equal(slow, fast), 'every bit' if ok else 'did not run')
 
 print('\nEverything matches.' if not bad else f'\n{len(bad)} mismatches: ' + ', '.join(bad)); sys.exit(bool(bad))
