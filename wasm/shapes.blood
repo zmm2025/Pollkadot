@@ -50,6 +50,61 @@ pub fn View.place(v: View, a: [f32], b: [f32], from: u64, pick: [u16], n: u64, g
     }
 }
 
+/// Moves the `n` points of a closed outline outward by `by` pixels, or inward if it's negative. A sharp corner gets two
+/// points, one for each side. Reads them from `p[from]` on and writes to the start of `p`, with the first point repeated at the
+/// end. Returns how many that makes.
+@inline(always) @overflow(wrap)
+priv fn grow(mut p: [f32], from: u64, n: u64, by: f32) -> u64 {
+    let m: u64 = 0
+    let last: u64 = 2 * (n - 1)
+    let ux: f32 = 0.0
+    let uy: f32 = 0.0
+    // the outward direction of the edge that ends at the first point
+    let k: u64 = n - 1
+    while k > 0 {
+        let dx: f32 = p[from] - p[from + 2 * k]
+        let dy: f32 = p[from + 1] - p[from + 2 * k + 1]
+        let l: f32 = dx * dx + dy * dy
+        if l > 1.0e-8 {
+            let i: f32 = 1.0 / l.sqrt()
+            ux = - dy * i
+            uy = dx * i
+            break
+        }
+        k -= 1
+    }
+    for j in 0..n {
+        let x: f32 = p[from + 2 * j]
+        let y: f32 = p[from + 2 * j + 1]
+        let e: u64 = if 2 * j == last { 0 } else { 2 * j + 2 }
+        let dx: f32 = p[from + e] - x
+        let dy: f32 = p[from + e + 1] - y
+        let l: f32 = dx * dx + dy * dy
+        if l <= 1.0e-8 { continue }
+        let i: f32 = 1.0 / l.sqrt()
+        let wx: f32 = - dy * i
+        let wy: f32 = dx * i
+        let dot: f32 = ux * wx + uy * wy
+        if dot >= 0.0 {
+            let q: f32 = by / (1.0 + dot)
+            p[2 * m] = x + (ux + wx) * q
+            p[2 * m + 1] = y + (uy + wy) * q
+            m += 1
+        } else {
+            p[2 * m] = x + ux * by
+            p[2 * m + 1] = y + uy * by
+            p[2 * m + 2] = x + wx * by
+            p[2 * m + 3] = y + wy * by
+            m += 2
+        }
+        ux = wx
+        uy = wy
+    }
+    p[2 * m] = p[0]
+    p[2 * m + 1] = p[1]
+    if m == 0 { 0 } else { m + 1 }
+}
+
 /// Edges inside one pixel, added up before they go into the buffers.
 @derive(Copy)
 priv struct Cell {
@@ -65,7 +120,7 @@ priv struct Cell {
 /// Moves one pixel's edges into the buffers. `f` gets signed area as differences along the row: a running sum gives each
 /// pixel's coverage. `s` gets the outline, `sw` wide, spread over the 4 pixels around its middle as a soft hairline.
 @inline(always) @overflow(wrap)
-priv fn Cell.flush(c: Cell, mut f: [f32], mut s: [f32], mut touched: [u64], stride: i32, sh: u32, cx: i32, cy: i32, sw: f32, sign: f32) {
+priv fn Cell.flush(c: Cell, mut f: [f32], mut s: [f32], mut touched: [u64], stride: i32, sh: u32, cx: i32, cy: i32, sw: f32, sign: f32, lined: bool) {
     let one: u64 = 1
     let i: u64 = (cy * stride + cx).to_u64()
     f[i] += (c.cover - c.area) * sign
@@ -73,7 +128,7 @@ priv fn Cell.flush(c: Cell, mut f: [f32], mut s: [f32], mut touched: [u64], stri
     let row: u64 = cy.to_u64()
     touched[row] |= (one << (cx.to_u32() >> sh).to_u64()) | (one << ((cx + 1).to_u32() >> sh).to_u64())
     let len: f32 = c.len
-    if len > 0.0 {
+    if lined && len > 0.0 {
         let half: f32 = 0.5 * len
         let left: bool = c.lx < half
         let up: bool = c.ly < half
@@ -96,7 +151,7 @@ priv fn Cell.flush(c: Cell, mut f: [f32], mut s: [f32], mut touched: [u64], stri
 
 /// Adds a line through `n` points to a shape's buffers, which must have room for a pixel on every side of it.
 @inline(always) @overflow(wrap)
-priv fn trace(mut f: [f32], mut s: [f32], mut touched: [u64], stride: i32, sh: u32, pts: [f32], n: u64, sw: f32, sign: f32) {
+priv fn trace(mut f: [f32], mut s: [f32], mut touched: [u64], stride: i32, sh: u32, pts: [f32], n: u64, sw: f32, sign: f32, lined: bool) {
     let px: f32 = pts[0]
     let py: f32 = pts[1]
     let cx: i32 = px.to_i32()
@@ -109,7 +164,7 @@ priv fn trace(mut f: [f32], mut s: [f32], mut touched: [u64], stride: i32, sh: u
         let y: f32 = pts[2 * k + 1]
         let dx: f32 = x - px
         let dy: f32 = y - py
-        let len: f32 = (dx * dx + dy * dy).sqrt()
+        let len: f32 = if lined { (dx * dx + dy * dy).sqrt() } else { 0.0 }
         px = x
         py = y
         let nu: f32 = u + dx
@@ -118,9 +173,11 @@ priv fn trace(mut f: [f32], mut s: [f32], mut touched: [u64], stride: i32, sh: u
             let mu: f32 = 0.5 * (u + nu)
             c.cover += dy
             c.area += dy * mu
-            c.len += len
-            c.lx += len * mu
-            c.ly += len * 0.5 * (v + nv)
+            if lined {
+                c.len += len
+                c.lx += len * mu
+                c.ly += len * 0.5 * (v + nv)
+            }
             u = nu
             v = nv
             continue
@@ -143,13 +200,15 @@ priv fn trace(mut f: [f32], mut s: [f32], mut touched: [u64], stride: i32, sh: u
             let dt: f32 = to - t
             let mid: f32 = 0.5 * (t + to)
             let mu: f32 = u + dx * mid
-            let piece: f32 = len * dt
             c.cover += dy * dt
             c.area += dy * dt * mu
-            c.len += piece
-            c.lx += piece * mu
-            c.ly += piece * (v + dy * mid)
-            c.flush(mut f, mut s, mut touched, stride, sh, cx, cy, sw, sign)
+            if lined {
+                let piece: f32 = len * dt
+                c.len += piece
+                c.lx += piece * mu
+                c.ly += piece * (v + dy * mid)
+            }
+            c.flush(mut f, mut s, mut touched, stride, sh, cx, cy, sw, sign, lined)
             c = Cell { cover: 0.0, area: 0.0, len: 0.0, lx: 0.0, ly: 0.0 }
             t = to
             if side {
@@ -167,16 +226,30 @@ priv fn trace(mut f: [f32], mut s: [f32], mut touched: [u64], stride: i32, sh: u
         let dt: f32 = 1.0 - t
         let mid: f32 = 0.5 * (t + 1.0)
         let mu: f32 = u + dx * mid
-        let piece: f32 = len * dt
         c.cover += dy * dt
         c.area += dy * dt * mu
-        c.len += piece
-        c.lx += piece * mu
-        c.ly += piece * (v + dy * mid)
+        if lined {
+            let piece: f32 = len * dt
+            c.len += piece
+            c.lx += piece * mu
+            c.ly += piece * (v + dy * mid)
+        }
         u = x - cx.to_f32()
         v = y - cy.to_f32()
     }
-    c.flush(mut f, mut s, mut touched, stride, sh, cx, cy, sw, sign)
+    c.flush(mut f, mut s, mut touched, stride, sh, cx, cy, sw, sign, lined)
+}
+
+/// `trace` with and without the outline. Each ring is a call of its own, so a browser can swap in its optimized version of
+/// this code while the first frame is still being drawn.
+@inline(never)
+priv fn trace_lined(mut f: [f32], mut s: [f32], mut touched: [u64], stride: i32, sh: u32, pts: [f32], n: u64, sw: f32, sign: f32) {
+    trace(mut f, mut s, mut touched, stride, sh, pts, n, sw, sign, true)
+}
+
+@inline(never)
+priv fn trace_plain(mut f: [f32], mut s: [f32], mut touched: [u64], stride: i32, sh: u32, pts: [f32], n: u64, sign: f32) {
+    trace(mut f, mut s, mut touched, stride, sh, pts, n, 0.0, sign, false)
 }
 
 /// The same for a shape that reaches past the frame: each edge is cut to the box from (1, 1) to (w, h) first.
@@ -218,7 +291,7 @@ priv fn trace_cut(
             let cut: [f32; 4] = [
                 keep(x0 + dx * l0, w), keep(y0 + dy * l0, h), keep(x0 + dx * l1, w), keep(y0 + dy * l1, h),
             ]
-            trace(mut f, mut s, mut touched, stride, sh, cut[..], 2, sw, sign)
+            trace(mut f, mut s, mut touched, stride, sh, cut[..], 2, sw, sign, sw > 0.0)
         }
     }
 }
@@ -229,7 +302,7 @@ priv fn keep(x: f32, most: f32) -> f32 { std.f32.min(most, std.f32.max(1.0, x)) 
 @inline(always) @overflow(wrap)
 priv fn side(mut f: [f32], mut s: [f32], mut touched: [u64], stride: i32, sh: u32, a: f32, b: f32, h: f32, sign: f32) {
     let cut: [f32; 4] = [1.0, keep(a, h), 1.0, keep(b, h)]
-    trace(mut f, mut s, mut touched, stride, sh, cut[..], 2, 0.0, sign)
+    trace(mut f, mut s, mut touched, stride, sh, cut[..], 2, 0.0, sign, false)
 }
 
 /// Fills shapes in order, outlined in the same colour so no gaps show between them. `first` splits `rings` into shapes and
@@ -240,12 +313,16 @@ priv fn side(mut f: [f32], mut s: [f32], mut touched: [u64], stride: i32, sh: u3
 @overflow(wrap)
 pub fn fill_shapes(
     v: View, a: [f32], b: [f32], ba: [f32], bb: [f32], rings: [u32], first: [u32], sign: [f32], order: [u32],
-    groups: [u32], color: [u32], alpha: [f32], thin: Thin, mut pick: [u16], mut count: [u32], sw: f32, seams: bool, mut pts: [f32], mut f: [f32], mut s: [f32], mut touched: [u64],
-    mut dst: [u32], w: u32, h: u32,
+    groups: [u32], color: [u32], alpha: [f32], thin: Thin, mut pick: [u16], mut count: [u32], sw: f32, seams: bool,
+    mut pts: [f32], mut f: [f32], mut s: [f32], mut touched: [u64], mut dst: [u32], w: u32, h: u32,
 ) {
     let wf: f32 = (w - 2).to_f32()
     let hf: f32 = (h - 2).to_f32()
     let cap: f32 = std.f32.min(1.0, 1.5 * sw)
+    let out: f32 = if seams { 0.0 } else { 0.5 * sw }
+    // The outline, and a little extra because a point and its box are rounded in different ways.
+    let room: f32 = 1.5 * out + 0.125
+    let raw: u64 = pts.len() / 2
     for g in 0..groups.len() - 1 {
         let m0: u64 = groups[g].to_u64()
         let m1: u64 = groups[g + 1].to_u64()
@@ -256,6 +333,7 @@ pub fn fill_shapes(
             let t: [f32; 4] = v.bounds(ba, bb, order[m].to_u64())
             q = [std.f32.min(q[0], t[0]), std.f32.min(q[1], t[1]), std.f32.max(q[2], t[2]), std.f32.max(q[3], t[3])]
         }
+        q = [q[0] - room, q[1] - room, q[2] + room, q[3] + room]
         if q[3] <= 1.0 || q[1] >= hf || q[2] <= 1.0 || q[0] >= wf { continue }
         let cut: bool = q[0] < 1.0 || q[1] < 1.0 || q[2] >= wf || q[3] >= hf
         let x0: i32 = if cut { std.f32.max(q[0], 1.0).to_i32() - 1 } else { q[0].to_i32() - 1 }
@@ -281,11 +359,19 @@ pub fn fill_shapes(
             for r in first[i].to_u64()..first[i + 1].to_u64() {
                 let from: u64 = rings[r].to_u64()
                 let n: u64 = thin.line(a, b, r, from, rings[r + 1].to_u64(), mut pick, mut count)
-                v.place(a, b, from, pick, n, gx, gy, mut pts)
-                pts[2 * n] = pts[0]
-                pts[2 * n + 1] = pts[1]
-                if cut { trace_cut(mut f, mut s, mut touched, bw, sh, pts, n + 1, sw, sign[r], wf - gx, hf - gy) }
-                else { trace(mut f, mut s, mut touched, bw, sh, pts, n + 1, sw, sign[r]) }
+                if seams {
+                    v.place(a, b, from, pick, n, gx, gy, mut pts)
+                    pts[2 * n] = pts[0]
+                    pts[2 * n + 1] = pts[1]
+                    if cut { trace_cut(mut f, mut s, mut touched, bw, sh, pts, n + 1, sw, sign[r], wf - gx, hf - gy) }
+                    else { trace_lined(mut f, mut s, mut touched, bw, sh, pts, n + 1, sw, sign[r]) }
+                } else {
+                    v.place(a, b, from, pick, n, gx, gy, mut pts[raw..])
+                    let most: u64 = grow(mut pts, raw, n, - out * sign[r])
+                    if most == 0 { continue }
+                    if cut { trace_cut(mut f, mut s, mut touched, bw, sh, pts, most, 0.0, sign[r], wf - gx, hf - gy) }
+                    else { trace_plain(mut f, mut s, mut touched, bw, sh, pts, most, sign[r]) }
+                }
             }
         }
         let paint: Paint = Paint.of(color[c], alpha[c])
@@ -296,7 +382,8 @@ pub fn fill_shapes(
             let o: u64 = (y * bw).to_u64()
             let e: u64 = o + bw.to_u64()
             let l: u64 = ((y0 + y) * w.to_i32() + bx).to_u64()
-            resolve(mut f[o..e], mut s[o..e], mut dst[l..l + bw.to_u64()], t, sh, paint, cap, seams)
+            if seams { resolve(mut f[o..e], mut s[o..e], mut dst[l..l + bw.to_u64()], t, sh, paint, cap) }
+            else { resolve_beside(mut f[o..e], mut dst[l..l + bw.to_u64()], t, sh, paint) }
         }
     }
 }

@@ -39,7 +39,7 @@ pub fn fill_circles(
                 t |= end(mut f, x + half - bx.to_f32(), right - bx.to_f32(), 0.0 - thick, sh)
             }
             let l: u64 = (row * w.to_i32() + bx).to_u64()
-            resolve(mut f[0..bw.to_u64()], mut s[0..bw.to_u64()], mut dst[l..l + bw.to_u64()], t, sh, paint, 0.0, true)
+            resolve(mut f[0..bw.to_u64()], mut s[0..bw.to_u64()], mut dst[l..l + bw.to_u64()], t, sh, paint, 0.0)
         }
     }
 }
@@ -79,6 +79,7 @@ pub fn trace_circles(
         let ya: i32 = std.f32.max(0.0, y - far + 0.5).to_i32()
         let yb: i32 = std.f32.min(h.to_f32(), y + far + 0.5).to_i32()
         let vr: simd<f32, 4> = std.simd.f32x4.splat(r)
+        let rr: simd<f32, 4> = std.simd.f32x4.splat(r * r)
         for row in ya..yb {
             let dy: f32 = row.to_f32() + 0.5 - y
             let out: f32 = std.f32.max(0.0, far * far - dy * dy).sqrt()
@@ -99,7 +100,9 @@ pub fn trace_circles(
                 let dd: simd<f32, 4> = std.simd.f32x4.splat(dy * dy)
                 let o: u64 = (row * w.to_i32() + p).to_u64()
                 while p < q {
-                    let d: simd<f32, 4> = root(dx * dx + dd) - vr
+                    // the distance to the circle, as (d * d - r * r) / (d + r): `root` alone is too rough for large circles
+                    let q2: simd<f32, 4> = dx * dx + dd
+                    let d: simd<f32, 4> = (q2 - rr) / (root(q2) + vr)
                     let c: simd<f32, 4> = std.simd.f32x4.max(zero, std.simd.f32x4.min(rim - std.simd.f32x4.max(d, zero - d), most))
                     let l: simd<f32, 4> = std.simd.f32x4.load_slice(s, o)
                     std.simd.f32x4.store_slice(l + c - l * c, mut s, o)

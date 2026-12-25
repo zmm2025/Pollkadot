@@ -83,60 +83,99 @@ priv fn Paint.beside(p: Paint, mut d: [u32], i: u64, q: simd<u32, 4>, clear: sim
 
 /// Turns one row of a shape's buffers into coverage, paints it over `d` and clears it.
 /// `f` holds differences whose running sum is the fill's coverage, `s` the outline's coverage, at most `cap`.
-/// `touched` has a bit for each block of `1 << sh` pixels where either holds something.
-/// There are two ways to paint a pixel that is partly covered, to look like the browser's own canvas:
-/// - with `seams`, the fill and then the outline are blended over what is there, so between two shapes that share an edge
-///   some of the background shows through
-/// - without, a shape takes the part of the pixel nothing covers yet before it hides anything, so nothing shows through.
-///   Half of the outline lies inside the shape and adds nothing.
+/// `touched` has a bit for each block of `1 << sh` pixels where either holds something. A shape that goes on past the right
+/// side has no edge there, so its coverage lasts to the end of the row.
+/// The fill and then the outline are blended over what is there, so between two shapes that share an edge some of the
+/// background shows through, as it does on a canvas that works with coverage.
 @overflow(wrap)
-pub fn resolve(mut f: [f32], mut s: [f32], mut d: [u32], touched: u64, sh: u32, paint: Paint, cap: f32, seams: bool) {
+pub fn resolve(mut f: [f32], mut s: [f32], mut d: [u32], touched: u64, sh: u32, paint: Paint, cap: f32) {
     let one: simd<f32, 4> = std.simd.f32x4.splat(1.0)
     let zero: simd<f32, 4> = std.simd.f32x4.splat(0.0)
     let most: simd<f32, 4> = std.simd.f32x4.splat(cap)
     let full: simd<u32, 4> = std.simd.u32x4.splat(256)
-    let half: simd<f32, 4> = std.simd.f32x4.splat(0.5)
     let sum: simd<f32, 4> = zero
     let at: u64 = 0
     let left: u64 = touched
     while left != 0 {
         let b: u64 = std.u64.trailing_zeros(left) << sh.to_u64()
         left &= left - 1
-        if at < b {
-            // No edges here, so the coverage stays what it was.
-            let q: simd<u32, 4> = weights(std.simd.f32x4.min(std.simd.f32x4.max(sum, zero - sum), one) * paint.alpha)
-            let level: u32 = std.simd.u32x4.lane(q, 0)
-            if level == 256 {
-                while at < b {
-                    std.simd.u32x4.store_slice(paint.px, mut d, at)
-                    at += 4
-                }
-            } else if level != 0 {
-                while at < b {
-                    paint.over(mut d, at, q)
-                    at += 4
-                }
-            }
-        }
+        paint.span(mut d, at, b, sum)
         let e: u64 = b + (1 << sh.to_u64())
         at = b
         while at < e {
-            let a: [f32; 4] = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(f, at))
-            let v: simd<f32, 4> = std.simd.f32x4.from_array(a) + std.simd.f32x4.from_array([0.0, a[0], a[1], a[2]])
-            let w: [f32; 4] = std.simd.f32x4.to_array(v)
-            v = v + std.simd.f32x4.from_array([0.0, 0.0, w[0], w[1]]) + sum
+            let v: simd<f32, 4> = add_up(std.simd.f32x4.load_slice(f, at), sum)
             sum = std.simd.f32x4.splat(std.simd.f32x4.lane(v, 3))
             let g: simd<f32, 4> = std.simd.f32x4.min(std.simd.f32x4.max(v, zero - v), one)
             let h: simd<f32, 4> = std.simd.f32x4.min(std.simd.f32x4.load_slice(s, at), most)
-            let clear: simd<f32, 4> = if seams { (one - g * paint.alpha) * (one - h * paint.alpha) }
-                else { one - std.simd.f32x4.min(g + h * half, one) * paint.alpha }
-            let q: simd<u32, 4> = weights(one - clear)
+            let q: simd<u32, 4> = weights(one - (one - g * paint.alpha) * (one - h * paint.alpha))
             std.simd.f32x4.store_slice(zero, mut f, at)
             std.simd.f32x4.store_slice(zero, mut s, at)
             if std.simd.boolx4.all(q == full) { std.simd.u32x4.store_slice(paint.px, mut d, at) }
-            else if seams { paint.over(mut d, at, q) }
+            else { paint.over(mut d, at, q) }
+            at += 4
+        }
+    }
+    paint.span(mut d, at, d.len(), sum)
+}
+
+/// The same without an outline buffer, and with the shape taking the part of a pixel nothing covers yet before it hides
+/// anything. So nothing shows through between two shapes that share an edge, as on a canvas that takes a few samples per
+/// pixel.
+@overflow(wrap)
+pub fn resolve_beside(mut f: [f32], mut d: [u32], touched: u64, sh: u32, paint: Paint) {
+    let one: simd<f32, 4> = std.simd.f32x4.splat(1.0)
+    let zero: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    let full: simd<u32, 4> = std.simd.u32x4.splat(256)
+    let sum: simd<f32, 4> = zero
+    let at: u64 = 0
+    let left: u64 = touched
+    while left != 0 {
+        let b: u64 = std.u64.trailing_zeros(left) << sh.to_u64()
+        left &= left - 1
+        paint.span(mut d, at, b, sum)
+        let e: u64 = b + (1 << sh.to_u64())
+        at = b
+        while at < e {
+            let v: simd<f32, 4> = add_up(std.simd.f32x4.load_slice(f, at), sum)
+            sum = std.simd.f32x4.splat(std.simd.f32x4.lane(v, 3))
+            let clear: simd<f32, 4> = one - std.simd.f32x4.min(std.simd.f32x4.max(v, zero - v), one) * paint.alpha
+            let q: simd<u32, 4> = weights(one - clear)
+            std.simd.f32x4.store_slice(zero, mut f, at)
+            if std.simd.boolx4.all(q == full) { std.simd.u32x4.store_slice(paint.px, mut d, at) }
             else { paint.beside(mut d, at, q, clear) }
             at += 4
+        }
+    }
+    paint.span(mut d, at, d.len(), sum)
+}
+
+/// The running sum of 4 numbers, starting from `sum`.
+@inline(always)
+priv fn add_up(x: simd<f32, 4>, sum: simd<f32, 4>) -> simd<f32, 4> {
+    let a: [f32; 4] = std.simd.f32x4.to_array(x)
+    let v: simd<f32, 4> = std.simd.f32x4.from_array(a) + std.simd.f32x4.from_array([0.0, a[0], a[1], a[2]])
+    let w: [f32; 4] = std.simd.f32x4.to_array(v)
+    v + std.simd.f32x4.from_array([0.0, 0.0, w[0], w[1]]) + sum
+}
+
+/// Paints the pixels `at..to` of a row, where no edges are, so the coverage is `sum` all along.
+@inline(always) @overflow(wrap)
+priv fn Paint.span(p: Paint, mut d: [u32], at: u64, to: u64, sum: simd<f32, 4>) {
+    if at >= to { return }
+    let zero: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    let one: simd<f32, 4> = std.simd.f32x4.splat(1.0)
+    let q: simd<u32, 4> = weights(std.simd.f32x4.min(std.simd.f32x4.max(sum, zero - sum), one) * p.alpha)
+    let level: u32 = std.simd.u32x4.lane(q, 0)
+    let i: u64 = at
+    if level == 256 {
+        while i < to {
+            std.simd.u32x4.store_slice(p.px, mut d, i)
+            i += 4
+        }
+    } else if level != 0 {
+        while i < to {
+            p.over(mut d, i, q)
+            i += 4
         }
     }
 }
