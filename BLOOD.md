@@ -34,8 +34,8 @@ npm run test:wasm    # see below
 
 **Same picture?**
 
-- Still maps are drawn by the same canvas calls as before, in one go. Without a GPU no pixel differs, and none does in Firefox or WebKit. In Chrome with a GPU, up to about 150 pixels can differ by 1 to 3 levels of 255. The old code differs from itself by as much when it draws the same map twice.
-- Maps being dragged or zoomed are the same too, within 1 level on a handful of pixels. The exception is a drag that starts before the browser has the ready-made picture: the kernel draws those frames, like a transition.
+- Still maps are drawn by the same canvas calls as before, in one go. Without a GPU no pixel differs, and none does in Firefox or WebKit. In Chrome with a GPU, some views have a few pixels that differ: up to about 150 by at most 3 levels of 255, or up to 4 by at most 12 next to comparison rings. The old code also differs from itself when it draws the same map twice.
+- Maps being dragged or zoomed are the same too. In 110 views of overlapping circles, 6 had up to 27 pixels that differ, and the old code compared with itself had 8. The exception is a drag that starts before the browser has the ready-made picture: the kernel draws those frames, like a transition.
 - Overlapping circles are byte-identical to the original JavaScript.
 - Shapes, lines and circles in motion have slightly different edge pixels, because every anti-aliasing method rounds edges its own way. Chrome's software and GPU canvas also differ from each other.
 - What must not differ is the look of touching shapes. Chrome with a GPU takes 4 samples per pixel, so two shapes that share an edge fill it completely. Canvases that work with coverage blend one edge over the other, and a little background shows through as a faint line. The kernel can do both: a shape either takes the free part of a pixel first (`Paint.beside`), or is blended over what's there. `lookForSeams()` in `render.js` tries it on the browser's own canvas and picks.
