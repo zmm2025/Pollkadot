@@ -16,16 +16,18 @@ export async function startMotion() {
   const module = await fetchKernel();
   if (!module) return;
   const count = Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 2) - 1));
-  const started = Array.from({ length: count }, () => {
+  const ports = [];
+  const start = () => {
     const port = new Worker(new URL('./paint-worker.js', import.meta.url), { type: 'module' });
+    ports.push(port);
     return new Promise((done, fail) => {
       port.onmessage = e => (e.data.ready ? done({ port, spare: null }) : fail(new Error(e.data.error)));
       port.onerror = e => fail(e);
       port.postMessage({ module });
     });
-  });
+  };
   try {
-    const all = await Promise.all(started);
+    const all = await Promise.all(Array.from({ length: count }, start));
     all.forEach((w, i) => {
       w.port.onmessage = e => (e.data.error ? stopMotion(e.data.error) : finishPart(i, e.data));
       w.port.onerror = e => stopMotion(e.message);
@@ -33,13 +35,16 @@ export async function startMotion() {
     workers = all;
   } catch (e) {
     console.warn('Drawing without workers:', e.message);
+    for (const port of ports) port.terminate();
   }
 }
 // Goes back to drawing everything with the canvas.
 function stopMotion(why) {
   console.warn('Drawing without workers:', why);
+  clearTimeout(patience);
   for (const w of workers) w.port.terminate();
   workers = [];
+  held.clear();
   const lost = wanted || current;
   wanted = current = null;
   lost?.failed();
@@ -93,6 +98,17 @@ export const motionIdle = () => new Promise(done => (current || wanted ? idle.pu
 function settle() {
   if (!current && !wanted) for (const f of idle.splice(0)) f();
 }
+// Gives up on workers that don't answer: a frame takes a fraction of a second even on a slow phone. It looks twice, since a
+// page that was asleep wakes up to a timer that has run out before it hears from the workers.
+let patience = 0;
+function waitFor(job, again) {
+  clearTimeout(patience);
+  patience = setTimeout(() => {
+    if (current !== job) return;
+    if (again) waitFor(job, false);
+    else stopMotion('no answer');
+  }, 4000);
+}
 let load = []; // drawing time per 16 rows of the last frame, to hand every worker the same amount of work
 function startNext() {
   const job = wanted;
@@ -110,6 +126,10 @@ function startNext() {
     if (sum >= (total * edges.length) / n) edges.push(Math.min(h, 16 * (i + 1)));
   }
   while (edges.length <= n) edges.push(h);
+  if (!(h > 0)) {
+    job.shown?.([]);
+    return startNext();
+  }
   dropOld();
   const { hold, drop } = news;
   news = { hold: [], drop: [] };
@@ -123,6 +143,7 @@ function startNext() {
     w.port.postMessage(m, m.spare ? [m.spare] : []);
     w.spare = null;
   });
+  waitFor(current, true);
 }
 function finishPart(i, m) {
   const job = current;
@@ -133,6 +154,7 @@ function finishPart(i, m) {
   for (let s = y0 / 16; s < y1 / 16; s++) load[s] = 0.5 * load[s] + (0.5 * m.ms) / ((y1 - y0) / 16);
   if (--job.left) return;
   current = null;
+  clearTimeout(patience);
   if (job.shown) {
     const pad = job.frame.raw ? 0 : PAD;
     job.shown(

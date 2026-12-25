@@ -15,6 +15,7 @@ export async function startKernel(module) {
   fn.__wasm_call_ctors?.();
   const make = (Type, n) => {
     const p = fn.blood_alloc(Math.max(1, n) * Type.BYTES_PER_ELEMENT, 16) >>> 0;
+    if (!p) throw new Error('out of memory');
     return {
       p,
       n,

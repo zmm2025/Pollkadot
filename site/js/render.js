@@ -152,19 +152,18 @@ function mixCircles(c, RS) {
     }
     data[p + 3] = Math.round(255 * cov);
   }
-  return [{ image: img, x: 0, y: 0, clip: [0, 0, w, h] }];
+  return { w, h, parts: [{ image: img, x: 0, y: 0, clip: [0, 0, w, h] }] };
 }
 // Has the workers do what mixCircles does. They give the same bytes.
 const mixInWorkers = c =>
-  new Promise((done, failed) =>
-    drawMotion({ w: cv.width, h: cv.height, ...T(), scale: app.DPR, raw: mixOp(c) }, done, failed),
-  );
+  new Promise((done, failed) => {
+    const { width: w, height: h } = cv;
+    drawMotion({ w, h, ...T(), scale: app.DPR, raw: mixOp(c) }, parts => done({ w, h, parts }), failed);
+  });
 // full resolution during shape transitions (a low-res pass reads as blur that snaps sharp at the end); reduced only while panning/zooming
 const mixScale = () => (app.interacting && !scene.moving ? Math.min(1, app.DPR) : app.DPR);
 let mixed = null; // scratch canvas for the mixed circles
-function drawCirclesBlended(parts) {
-  const w = Math.round(app.W * mixScale()),
-    h = Math.round(app.H * mixScale());
+function drawCirclesBlended({ w, h, parts }) {
   // composite over whatever is already drawn (e.g. state borders) via a scratch canvas
   if (!mixed) mixed = document.createElement('canvas');
   if (mixed.width !== w || mixed.height !== h) {
@@ -263,8 +262,15 @@ function* countiesPath(E2, skip, tol) {
 const expandedPath = (E2, skip) => countiesPath(E2, skip, 0);
 const OTOL = 0.3; // map units (~0.4 px at full view): outlines are guides, so tiny wiggles are dropped
 const decimatedPath = (E2, skip) => countiesPath(E2, skip, OTOL);
+// Lines for both the canvas and the workers: the points, where each line starts, and the numbers of all lines.
+const lineSet = (pts, start) => ({
+  pts,
+  start,
+  at: Float32Array.from(pts),
+  all: Uint32Array.from(start.slice(1).keys()),
+});
 // Every state's real shape in outline o, sized for its share and centred on its spot in the cartogram, as lines:
-// { pts: [x, y, ...], start: first point of each line, and one past the last }.
+// { pts: [x, y, ...], start: first point of each line, and one past the last }, and see lineSet.
 function stateOutlines(o) {
   if (o.lines && o.linesHl === app.hl) return o.lines;
   const pts = [],
@@ -302,7 +308,7 @@ function stateOutlines(o) {
   }
   start.push(pts.length / 2);
   o.linesHl = app.hl;
-  return (o.lines = { pts, start });
+  return (o.lines = lineSet(pts, start));
 }
 // Every county outline in o without the wiggles decimatedPath drops, in the same form.
 function countyOutlines(o) {
@@ -323,11 +329,13 @@ function countyOutlines(o) {
     }
   }
   start.push(pts.length / 2);
-  return (o.lines = { pts, start });
+  return (o.lines = lineSet(pts, start));
 }
 function* outlinePath(o) {
   // cached per outline object (static shapes)
-  if (o.path && o.pathHl === app.hl && o.pathVis === scene.vis) return o.path;
+  const { hl } = app,
+    { vis } = scene;
+  if (o.path && o.pathHl === hl && o.pathVis === vis) return o.path;
   let P;
   if (o.gran === 'state') {
     P = new Path2D();
@@ -337,9 +345,10 @@ function* outlinePath(o) {
       for (let q = start[i] + 1; q < start[i + 1]; q++) P.lineTo(pts[2 * q], pts[2 * q + 1]);
     }
   } else P = yield* decimatedPath(o.E, i => hf(i) < 0.5);
+  if (hl !== app.hl || vis !== scene.vis) return P; // changed halfway: a new picture is on its way, so don't keep this one
   o.path = P;
-  o.pathHl = app.hl;
-  o.pathVis = scene.vis;
+  o.pathHl = hl;
+  o.pathVis = vis;
   return P;
 }
 // ---- static path caches (map coordinates; reused across pan/zoom frames) ----
@@ -367,13 +376,14 @@ function* countyPaths(pos) {
 }
 function* groupPaths(kind) {
   // one Path2D per (colour, alpha) for the current shapes: ~hundreds of fills instead of 3,142
-  const key = kind + '|' + app.colorVer;
-  if (SC.groups && SC.groups.key === key && SC.groups.disp === scene.disp) return SC.groups.list;
+  const key = kind + '|' + app.colorVer,
+    { disp } = scene;
+  if (SC.groups && SC.groups.key === key && SC.groups.disp === disp) return SC.groups.list;
   const m = new Map(),
-    paths = kind === 'circ' ? null : yield* countyPaths(scene.disp.pos);
+    paths = kind === 'circ' ? null : yield* countyPaths(disp.pos);
   for (let i = 0; i < NC; i++) {
     if (i % 128 === 127) yield;
-    if (kind === 'circ' && !(scene.disp.c[2 * NC + i] > 0)) continue;
+    if (kind === 'circ' && !(disp.c[2 * NC + i] > 0)) continue;
     const a = hf(i);
     if (a <= 0.001) continue;
     const col = colorOf(dispT(i), scene.colN[i]),
@@ -384,14 +394,14 @@ function* groupPaths(kind) {
       m.set(gk, g);
     }
     if (kind === 'circ') {
-      const c = scene.disp.c,
+      const { c } = disp,
         r = c[2 * NC + i];
       g.P.moveTo(c[i] + r, c[NC + i]);
       g.P.arc(c[i], c[NC + i], r, 0, 2 * Math.PI);
     } else g.P.addPath(paths[i]);
   }
   const list = [...m.values()];
-  SC.groups = { key, disp: scene.disp, list };
+  SC.groups = { key, disp, list };
   return list;
 }
 function cachedArcs(name, pos, list) {
@@ -424,8 +434,9 @@ export function markInteracting() {
   interactTimer = setTimeout(() => {
     app.interacting = false;
     if (!scene.disp) return;
-    if (motionReady()) settle();
-    else if (inMotion || scene.disp.type === 'shape' || scene.disp.overlap > 0.001) requestDraw();
+    if (motionReady()) {
+      if (!scene.moving) settle();
+    } else if (inMotion || scene.disp.type === 'shape' || scene.disp.overlap > 0.001) requestDraw();
   }, 160);
 }
 // ---- contiguous: whole-map bitmap used while panning/zooming (always complete and exactly aligned) ----
@@ -651,6 +662,8 @@ export function draw() {
   const t = T();
   settling++;
   scene.settled = false;
+  // the outline of what's selected, where this frame has it
+  if (scene.moving && app.sel >= 0) Object.assign(t, { sel: app.sel, path: selPath(t.k) });
   drawMotion(describeFrame(t), parts => showFrame(parts, t), draw);
   if (!scene.moving && !app.interacting) settle();
 }
@@ -671,10 +684,11 @@ function showStill() {
 // it's spread over many short steps. Anything that changes the picture meanwhile starts it over.
 let settling = 0; // goes up whenever a still picture in the making is out of date
 function settle() {
-  const mine = ++settling;
+  const mine = ++settling,
+    { disp } = scene;
   let steps = null;
   const go = answer => {
-    if (mine !== settling) return;
+    if (mine !== settling || disp !== scene.disp) return; // whatever changed it draws the map again
     const from = performance.now(),
       was = ctx;
     let step;
@@ -705,23 +719,36 @@ export function drawOverlay() {
   mctx.drawImage(bcv, 0, 0);
   drawSel(inMotion || T());
 }
-function drawSel({ k, ox, oy }) {
-  if (app.sel < 0 || !scene.disp) return;
-  const saved = ctx;
-  ctx = mctx;
-  ctx.setTransform(app.DPR * k, 0, 0, app.DPR * k, app.DPR * ox, app.DPR * oy);
-  ctx.beginPath();
+// Adds the outline of the selected county or state to the current path.
+function traceSel(k) {
   if (scene.disp.type === 'circ') {
     const c = scene.disp.c;
     const i = st.gran === 'state' ? stRep[app.sel] : app.sel;
     ctx.arc(c[i], c[NC + i], Math.max(c[2 * NC + i], 1.5 / k), 0, 2 * Math.PI);
   } else if (st.gran === 'state' && scene.lineShared) arcsPath(scene.lineShared, stArcs[app.sel]);
   else tracePath(scene.disp.pos, app.sel);
+}
+function selPath(k) {
+  const saved = ctx;
+  ctx = new Path2D();
+  traceSel(k);
+  const path = ctx;
+  ctx = saved;
+  return path;
+}
+function drawSel({ k, ox, oy, sel, path }) {
+  if (app.sel < 0 || !scene.disp) return;
+  const saved = ctx;
+  ctx = mctx;
+  ctx.setTransform(app.DPR * k, 0, 0, app.DPR * k, app.DPR * ox, app.DPR * oy);
+  ctx.beginPath();
+  if (sel !== app.sel) traceSel(k);
   ctx.strokeStyle = '#fff';
   ctx.lineWidth = 2.2 / k;
   ctx.shadowColor = 'rgba(0,0,0,.55)';
   ctx.shadowBlur = 3 * app.DPR;
-  ctx.stroke();
+  if (sel === app.sel) ctx.stroke(path);
+  else ctx.stroke();
   ctx.shadowBlur = 0;
   ctx.shadowColor = 'transparent';
   ctx = saved;
@@ -739,7 +766,18 @@ function showFrame(parts, t) {
   drawOverlay();
 }
 const WHITE = packed([255, 255, 255]);
-const page = packed(getComputedStyle(document.getElementById('stage')).backgroundColor.match(/[\d.]+/g).map(Number)); // prettier-ignore
+// The colour behind the map, which changes when the visitor's device switches between light and dark.
+const stage = document.getElementById('stage');
+let page = null;
+matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', () => (page = null));
+const behind = () =>
+  (page =
+    page ??
+    packed(
+      getComputedStyle(stage)
+        .backgroundColor.match(/[\d.]+/g)
+        .map(Number),
+    ));
 const typedLists = new WeakMap();
 // A list of numbers as an array the workers can hold on to.
 function keepList(list) {
@@ -790,7 +828,8 @@ function countyShapes() {
       sign[r] = (areas[j] < 0 ? -1 : 1) * (hole ? -1 : 1);
     });
   }
-  return (county = { first, starts, sign, alone, each, rings: Uint32Array.from(ringStart) });
+  const every = Uint32Array.from(sign.keys()); // all rings
+  return (county = { first, starts, sign, alone, each, every, rings: Uint32Array.from(ringStart) });
 }
 // The still map paints counties of one colour together, so no gaps show between those that touch (see groupPaths).
 // These are the same groups in the same order, split where counties don't touch: { order, groups } for the painter.
@@ -915,7 +954,7 @@ function describeFrame({ k, ox, oy }) {
     const white = 0.95 * scene.ringAlpha;
     // the rings of every county that isn't dimmed or hidden
     const shown = () => {
-      if (!app.hl && !scene.vis) return keep(countyShapes().every ??= Uint32Array.from(ringStart.subarray(1), (_, r) => r)); // prettier-ignore
+      if (!app.hl && !scene.vis) return keep(countyShapes().every);
       return Uint32Array.from(countyRing.flatMap((rs, i) => (hf(i) < 0.5 ? [] : rs)));
     };
     const outlines = (move, starts, list, width) =>
@@ -926,12 +965,10 @@ function describeFrame({ k, ox, oy }) {
       if (o.gran === 'county' && scene.moving) outlines({ from: o.E, to: o.E, at: 0 }, keep(countyShapes().rings), shown(), 0.8); // prettier-ignore
       else {
         const l = o.gran === 'county' ? countyOutlines(o) : stateOutlines(o);
-        l.at ??= Float32Array.from(l.pts);
-        l.all ??= Uint32Array.from(l.start.slice(1), (_, i) => i);
         outlines({ from: l.at, to: l.at, at: 0 }, keepList(l.start), o.gran === 'county' ? shown() : keep(l.all), o.gran === 'county' ? 0.8 : 1.3); // prettier-ignore
       }
     } else if (scene.ringC && disp.type === 'circ')
       ops.push({ op: 'rings', c: disp.c, r: scene.ringC, shown: alpha, width: 0.9 * px, least: still ? 0 : 0.6 * px, color: WHITE, alpha: white }); // prettier-ignore
   }
-  return { w: cv.width, h: cv.height, k: k * px, x: ox * px, y: oy * px, bg: page, ops };
+  return { w: cv.width, h: cv.height, k: k * px, x: ox * px, y: oy * px, bg: behind(), ops };
 }
