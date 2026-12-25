@@ -474,10 +474,18 @@ function scheduleExtent() {
   clearTimeout(extTimer);
   extTimer = setTimeout(buildExtent, 60);
 }
+// Whether the bitmap can stand in for the fills right now.
+const extentFits = () => scene.disp.type === 'shape' && !scene.moving && app.interacting && EXT.key === extKey();
+// The same for the paths of packed circles.
+const circlesFit = () => {
+  const { disp, moving } = scene;
+  if (disp.type !== 'circ' || disp.overlap > 0.001 || moving || !app.interacting) return false;
+  return !!SC.groups && SC.groups.disp === disp && SC.groups.key === 'circ|' + app.colorVer;
+};
 export const renderBase = () => run(paintBase());
 function* paintBase(spread) {
   const { k, ox, oy } = T(),
-    fromExtent = scene.disp.type === 'shape' && !scene.moving && app.interacting && EXT.key === extKey(),
+    fromExtent = extentFits(),
     part = fromExtent ? 'lines' : 'all',
     ready = yield* gather(k, part, spread);
   ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -496,7 +504,7 @@ function* paintBase(spread) {
   }
   ctx.setTransform(app.DPR * k, 0, 0, app.DPR * k, app.DPR * ox, app.DPR * oy);
   paintScene(k, part, ready);
-  if (scene.disp.type === 'shape' && !scene.moving && !app.interacting && !motionReady()) scheduleExtent();
+  if (scene.disp.type === 'shape' && !scene.moving && !app.interacting) scheduleExtent();
 }
 // States whose counties are showing, each with its opacity, or null when the whole country shows.
 function visibleStates() {
@@ -662,6 +670,13 @@ export function draw() {
   const t = T();
   settling++;
   scene.settled = false;
+  if (extentFits() || circlesFit()) {
+    // moving what's there around is less work than drawing the map again, even for the workers
+    cancelMotion();
+    inMotion = null;
+    renderBase();
+    return drawOverlay();
+  }
   // the outline of what's selected, where this frame has it
   if (scene.moving && app.sel >= 0) Object.assign(t, { sel: app.sel, path: selPath(t.k) });
   drawMotion(describeFrame(t), parts => showFrame(parts, t), draw);
