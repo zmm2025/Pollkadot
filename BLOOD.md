@@ -26,7 +26,7 @@ Heavy work in the site and the data pipeline, rewritten in [Blood](https://blood
 
 ```bash
 npm run build:wasm   # needs Blood 0.0.22 on PATH, or BLOOD=/path/to/blood
-npm run check:wasm   # the built file belongs to the source; with Blood installed, also rebuilds and compares the bytes
+npm run check:wasm   # the built file belongs to the source; with the same version of Blood installed, also rebuilds and compares the bytes
 npm run test:wasm    # see below
 ```
 
@@ -34,13 +34,33 @@ npm run test:wasm    # see below
 
 **Same picture?**
 
-- Still maps are drawn by the same canvas calls as before, in one go. Without a GPU no pixel differs. With one, a few pixels can differ by 1 or 2 levels of 255, as they do when the old code draws the same map twice.
-- Maps being dragged or zoomed are the same too, within 1 level on a handful of pixels.
+- Still maps are drawn by the same canvas calls as before, in one go. Without a GPU no pixel differs, and none does in Firefox or WebKit. In Chrome with a GPU, up to about 150 pixels can differ by 1 to 3 levels of 255. The old code differs from itself by as much when it draws the same map twice.
+- Maps being dragged or zoomed are the same too, within 1 level on a handful of pixels. The exception is a drag that starts before the browser has the ready-made picture: the kernel draws those frames, like a transition.
 - Overlapping circles are byte-identical to the original JavaScript.
 - Shapes, lines and circles in motion have slightly different edge pixels, because every anti-aliasing method rounds edges its own way. Chrome's software and GPU canvas also differ from each other.
 - What must not differ is the look of touching shapes. Chrome with a GPU takes 4 samples per pixel, so two shapes that share an edge fill it completely. Canvases that work with coverage blend one edge over the other, and a little background shows through as a faint line. The kernel can do both: a shape either takes the free part of a pixel first (`Paint.beside`), or is blended over what's there. `lookForSeams()` in `render.js` tries it on the browser's own canvas and picks.
 - Outlines in motion skip points that would move them by less than a fifth of a pixel at any moment of the transition.
 - Lines have a rule of their own. Borders meet end to end, so where two overlap the stronger one counts. Comparison outlines are separate shapes that cross, and add up: a tangle of thin lines turns solid white, as it does on a canvas.
+
+### Speed
+
+Median time from one drawn frame of a transition to the next, in Chrome with a GPU. "Slow phone" is a phone-sized page on the same PC with everything slowed to a quarter of its speed: Chrome slows the page, and the workers draw every frame four times.
+
+| Transition | Desktop | Slow phone |
+| --- | --- | --- |
+| Packed circles, population to GDP | 8.2 → 6.8 ms | 32 → 18 ms |
+| Packed circles to circles in place | 14 → 9.6 ms | 40 → 20 ms |
+| Packed circles to contiguous | 31 → 13 ms | 101 → 32 ms |
+| The same with land outlines | 473 → 19 ms | 2,035 → 60 ms |
+| Contiguous, population to GDP | 30 → 12 ms | 116 → 33 ms |
+| The same with land outlines | 486 → 19 ms | 2,037 → 62 ms |
+| Contiguous, vote share to winner | 34 → 12 ms | 117 → 33 ms |
+
+The page also stalled when a transition ended, because the still map was drawn in one go: with land outlines for about 450 ms on desktop and 2 s on the slow phone, now 20 ms and 53 to 85 ms.
+
+These are medians of 2 runs with old and new taking turns, on a busy PC (Ryzen 5 5600X). They're from commit `0138a04`. After it, the kernel itself got faster: filling the counties of a desktop frame went from 15.1 to 9.9 ms on one thread, and land outlines from 13.8 to 10.9 ms.
+
+Dragging, zooming, hovering, the curve and picking a state were compared on the slow phone and on desktop too, in quick runs of 1 to 3 rounds. None of them draws frames more slowly than before. After some zooms, drawing the sharp map takes one longer frame than it did (14 to 21 ms instead of 7 to 14 ms).
 
 ### What didn't help
 
@@ -50,7 +70,7 @@ npm run test:wasm    # see below
 
 ### Not done
 
-- The kernel was only run in Chromium. Firefox and Safari use it if they have the features it needs, and the canvas code otherwise, but neither was tested.
+- The full tests only ran in Chromium. In Firefox and WebKit (Safari's engine, on Windows), a short run of transitions and still maps worked and used the kernel. Safari itself wasn't available.
 - No real phone was available. The phone numbers come from a PC slowed to a quarter of its speed.
 
 ### Next
