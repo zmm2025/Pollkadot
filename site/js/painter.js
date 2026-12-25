@@ -28,7 +28,7 @@ export class Painter {
   constructor(kernel) {
     this.k = kernel;
     this.held = new Map(); // arrays kept in kernel memory: id -> block
-    this.boxes = new Map(); // bounds of the groups of points in kept arrays: 'points|starts' -> block
+    this.boxes = new Map(); // what was worked out from kept arrays: 'points|starts' -> bounds, and see `thin`
     this.temps = [];
     this.size = 0;
   }
@@ -42,7 +42,7 @@ export class Painter {
     this.held.delete(id);
     for (const [key, box] of this.boxes)
       if (key.split('|').includes(String(id))) {
-        this.k.free(box);
+        for (const b of box.pick ? [box.pick, box.count] : [box]) this.k.free(b);
         this.boxes.delete(key);
       }
   }
@@ -63,6 +63,23 @@ export class Painter {
       this.boxes.set(key, box);
     }
     return box;
+  }
+  // Which points of the lines between two kept layouts are needed at this scale: { most, pick, count } for the kernel, which
+  // fills it in. It moves lines by a tenth of a pixel at most, and starts over when the map grows past a power of two.
+  thin(a, b, starts, scale) {
+    const key = ['thin', a.ref, b.ref, starts.ref].join('|'),
+      level = Math.ceil(Math.log2(scale));
+    let t = this.boxes.get(key);
+    if (!t) {
+      const s = this.in(starts);
+      t = { level, pick: this.k.make(Uint16Array, this.in(a).n / 2), count: this.k.zeros(Uint32Array, s.n) };
+      this.boxes.set(key, t);
+    }
+    if (t.level !== level) {
+      t.level = level;
+      t.count.a.fill(0);
+    }
+    return [(0.1 / 2 ** level) ** 2, t.pick, t.count];
   }
   // Working memory for `width` x `h` pixels: every buffer is all zeros between frames.
   reserve(width, h) {
@@ -130,7 +147,7 @@ export class Painter {
           layer = cut(this.buf.mix, n);
         new Uint32Array(this.k.fn.memory.buffer, layer.p, n).fill(0);
         this.k.call('fill_shapes', ...view, this.in(a), this.in(b), this.box(a, op.starts), this.box(b, op.starts),
-          this.in(op.rings), this.in(op.first), this.in(op.sign), this.in(op.order), this.in(op.groups), this.in(op.color), this.in(op.alpha), op.stroke, op.seams ? 1 : 0,
+          this.in(op.rings), this.in(op.first), this.in(op.sign), this.in(op.order), this.in(op.groups), this.in(op.color), this.in(op.alpha), ...this.thin(a, b, op.rings, frame.k), op.stroke, op.seams ? 1 : 0,
           this.points, this.buf.fill, this.buf.edge, rows, layer, width, height); // prettier-ignore
         this.k.call('lay', layer, px);
       } else if (op.op === 'circles') {
@@ -145,7 +162,7 @@ export class Painter {
         if (op.op === 'lines') {
           const { a, b } = op;
           this.k.call('trace_lines', ...view, this.in(a), this.in(b), this.box(a, op.starts), this.box(b, op.starts),
-            this.in(op.starts), this.in(op.list), op.closed ? 1 : 0, half, op.slack, this.buf.fill, rows, line, lineRows, width, height, shift); // prettier-ignore
+            this.in(op.starts), this.in(op.list), ...this.thin(a, b, op.starts, frame.k), op.closed ? 1 : 0, half, op.slack, this.buf.fill, rows, line, lineRows, width, height, shift); // prettier-ignore
         } else {
           const c = this.in(op.c),
             r = this.in(op.r);

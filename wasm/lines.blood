@@ -71,11 +71,11 @@ priv fn segment(
     }
 }
 
-/// Draws one line, through points `from..to` on their way from `a` to `b`. Runs of points that stay within `slack` pixels
+/// Draws one line, through the `n` points in `pick`, counted from `from`, on their way from `a` to `b`. Runs of points that stay within `slack` pixels
 /// of a straight line become one.
 @inline(never) @overflow(wrap)
 priv fn polyline(
-    v: View, a: [f32], b: [f32], from: u64, to: u64, closed: bool, r: f32, slack: f32, mut s: [f32], mut touched: [u64],
+    v: View, a: [f32], b: [f32], from: u64, pick: [u16], n: u64, closed: bool, r: f32, slack: f32, mut s: [f32], mut touched: [u64],
     w: i32, h: i32, sh: u32,
 ) {
     let fx: f32 = (a[2 * from] + (b[2 * from] - a[2 * from]) * v.e) * v.k + v.x
@@ -91,7 +91,8 @@ priv fn polyline(
     let uy: f32 = 0.0
     let wx: f32 = 0.0
     let wy: f32 = 0.0
-    for k in from + 1..to {
+    for m in 1..n {
+        let k: u64 = from + pick[from + m].to_u64()
         let x: f32 = (a[2 * k] + (b[2 * k] - a[2 * k]) * v.e) * v.k + v.x
         let y: f32 = (a[2 * k + 1] + (b[2 * k + 1] - a[2 * k + 1]) * v.e) * v.k + v.y
         let dx: f32 = x - px
@@ -145,9 +146,12 @@ priv fn join(
         if left == 0 { continue }
         rows[row.to_u64()] = 0
         while left != 0 {
-            let c: i32 = std.u64.trailing_zeros(left).to_i32() << bsh.to_i32()
-            let e: i32 = c + (1 << bsh.to_i32())
-            left &= left - 1
+            // the next run of blocks with something in them; the blocks of a row fill fewer than 64 bits
+            let f: u64 = std.u64.trailing_zeros(left)
+            let n: u64 = std.u64.trailing_zeros(~(left >> f))
+            left = (left >> (f + n)) << (f + n)
+            let c: i32 = f.to_i32() << bsh.to_i32()
+            let e: i32 = (f + n).to_i32() << bsh.to_i32()
             mark(mut touched, sh, y + row, x + c, x + e)
             let i: u64 = (row * bw + c).to_u64()
             let o: u64 = ((y + row) * w + x + c).to_u64()
@@ -170,8 +174,8 @@ priv fn join(
 /// must be zero and are left so.
 @overflow(wrap)
 pub fn trace_lines(
-    v: View, a: [f32], b: [f32], box_a: [f32], box_b: [f32], start: [u32], list: [u32], closed: bool, r: f32, slack: f32,
-    mut t: [f32], mut rows: [u64], mut s: [f32], mut touched: [u64], w: u32, h: u32, sh: u32,
+    v: View, a: [f32], b: [f32], box_a: [f32], box_b: [f32], start: [u32], list: [u32], thin: Thin, mut pick: [u16],
+    mut count: [u32], closed: bool, r: f32, slack: f32,    mut t: [f32], mut rows: [u64], mut s: [f32], mut touched: [u64], w: u32, h: u32, sh: u32,
 ) {
     let reach: f32 = r + 0.5
     for j in 0..list.len() {
@@ -179,9 +183,9 @@ pub fn trace_lines(
         let q: [f32; 4] = v.bounds(box_a, box_b, c)
         if q[2] + reach <= 0.0 || q[3] + reach <= 0.0 || q[0] - reach >= w.to_f32() || q[1] - reach >= h.to_f32() { continue }
         let from: u64 = start[c].to_u64()
-        let to: u64 = start[c + 1].to_u64()
+        let n: u64 = thin.line(a, b, c, from, start[c + 1].to_u64(), mut pick, mut count)
         if !closed {
-            polyline(v, a, b, from, to, false, r, slack, mut s, mut touched, w.to_i32(), h.to_i32(), sh)
+            polyline(v, a, b, from, pick, n, false, r, slack, mut s, mut touched, w.to_i32(), h.to_i32(), sh)
             continue
         }
         // the line's own part of the frame: a whole number of blocks wide, with room for the 4 pixels drawn at a time
@@ -195,7 +199,7 @@ pub fn trace_lines(
         let bw: i32 = (wide + mask) & ~mask
         if x + bw > w.to_i32() { x = w.to_i32() - bw }
         let own: View = View { e: v.e, k: v.k, x: v.x - x.to_f32(), y: v.y - y.to_f32() }
-        polyline(own, a, b, from, to, true, r, slack, mut t, mut rows, bw, bh, bsh)
+        polyline(own, a, b, from, pick, n, true, r, slack, mut t, mut rows, bw, bh, bsh)
         join(mut t, mut rows, bw, bh, bsh, mut s, mut touched, w.to_i32(), sh, x, y)
     }
 }

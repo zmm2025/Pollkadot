@@ -1,0 +1,59 @@
+namespace map
+
+/// Which points of each line matter: a line's points on their way from one layout to another, without those that would
+/// move it by less than the eye can see. Lines are worked out the first time they are drawn.
+@derive(Copy)
+pub struct Thin {
+    /// The square of how far a line may move, in map units.
+    most: f32
+}
+
+/// The number of points to draw of line `i`, which has points `from..to`. Their numbers, counted from `from`, start at
+/// `pick[from]`. `count` holds 0 for lines that weren't drawn before.
+@inline(always)
+pub fn Thin.line(t: Thin, a: [f32], b: [f32], i: u64, from: u64, to: u64, mut pick: [u16], mut count: [u32]) -> u64 {
+    if count[i] == 0 { count[i] = t.choose(a, b, from, to, mut pick) }
+    count[i].to_u64()
+}
+
+/// Every point moves in a straight line from its place in `a` to its place in `b`. Taking both places as one point with 4
+/// coordinates, a point that is close to the straight line between two others there is close to it all the way.
+@inline(never) @overflow(wrap)
+priv fn Thin.choose(t: Thin, a: [f32], b: [f32], from: u64, to: u64, mut pick: [u16]) -> u32 {
+    let n: u32 = 1
+    let i: u64 = from
+    pick[from] = 0
+    while i + 1 < to {
+        let j: u64 = i + 1
+        while j + 1 < to && j - i < 16 {
+            if !t.straight(a, b, i, j + 1) { break }
+            j += 1
+        }
+        i = j
+        pick[from + n.to_u64()] = (i - from).to_u16()
+        n += 1
+    }
+    n
+}
+
+/// Whether every point between `i` and `j` is close to the straight line from one to the other.
+@inline(always) @overflow(wrap)
+priv fn Thin.straight(t: Thin, a: [f32], b: [f32], i: u64, j: u64) -> bool {
+    let p: simd<f32, 4> = std.simd.f32x4.from_array([a[2 * i], a[2 * i + 1], b[2 * i], b[2 * i + 1]])
+    let d: simd<f32, 4> = std.simd.f32x4.from_array([a[2 * j], a[2 * j + 1], b[2 * j], b[2 * j + 1]]) - p
+    let len: f32 = sum(d * d)
+    let inv: f32 = if len > 0.0 { 1.0 / len } else { 0.0 }
+    for k in i + 1..j {
+        let q: simd<f32, 4> = std.simd.f32x4.from_array([a[2 * k], a[2 * k + 1], b[2 * k], b[2 * k + 1]]) - p
+        let u: f32 = std.f32.min(1.0, std.f32.max(0.0, sum(q * d) * inv))
+        let off: simd<f32, 4> = q - d * std.simd.f32x4.splat(u)
+        if sum(off * off) > t.most { return false }
+    }
+    true
+}
+
+@inline(always)
+priv fn sum(v: simd<f32, 4>) -> f32 {
+    let x: [f32; 4] = std.simd.f32x4.to_array(v)
+    (x[0] + x[1]) + (x[2] + x[3])
+}

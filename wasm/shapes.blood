@@ -38,24 +38,15 @@ pub fn View.bounds(v: View, a: [f32], b: [f32], i: u64) -> [f32; 4] {
     )
 }
 
-/// Screen positions of points `from..to`, relative to (gx, gy), written to the start of `out`.
+/// Screen positions of the `n` points in `pick`, counted from `from`, relative to (gx, gy).
 @inline(always) @overflow(wrap)
-pub fn View.place(v: View, a: [f32], b: [f32], from: u64, to: u64, gx: f32, gy: f32, mut out: [f32]) {
-    let e: simd<f32, 4> = std.simd.f32x4.splat(v.e)
-    let k: simd<f32, 4> = std.simd.f32x4.splat(v.k)
-    let o: simd<f32, 4> = std.simd.f32x4.from_array([v.x - gx, v.y - gy, v.x - gx, v.y - gy])
-    let i: u64 = 2 * from
-    let j: u64 = 0
-    while i + 4 <= 2 * to {
-        let p: simd<f32, 4> = std.simd.f32x4.load_slice(a, i)
-        let q: simd<f32, 4> = std.simd.f32x4.load_slice(b, i)
-        std.simd.f32x4.store_slice((p + (q - p) * e) * k + o, mut out, j)
-        i += 4
-        j += 4
-    }
-    if i < 2 * to {
-        out[j] = (a[i] + (b[i] - a[i]) * v.e) * v.k + (v.x - gx)
-        out[j + 1] = (a[i + 1] + (b[i + 1] - a[i + 1]) * v.e) * v.k + (v.y - gy)
+pub fn View.place(v: View, a: [f32], b: [f32], from: u64, pick: [u16], n: u64, gx: f32, gy: f32, mut out: [f32]) {
+    let x: f32 = v.x - gx
+    let y: f32 = v.y - gy
+    for m in 0..n {
+        let i: u64 = 2 * (from + pick[from + m].to_u64())
+        out[2 * m] = (a[i] + (b[i] - a[i]) * v.e) * v.k + x
+        out[2 * m + 1] = (a[i + 1] + (b[i + 1] - a[i + 1]) * v.e) * v.k + y
     }
 }
 
@@ -249,7 +240,7 @@ priv fn side(mut f: [f32], mut s: [f32], mut touched: [u64], stride: i32, sh: u3
 @overflow(wrap)
 pub fn fill_shapes(
     v: View, a: [f32], b: [f32], ba: [f32], bb: [f32], rings: [u32], first: [u32], sign: [f32], order: [u32],
-    groups: [u32], color: [u32], alpha: [f32], sw: f32, seams: bool, mut pts: [f32], mut f: [f32], mut s: [f32], mut touched: [u64],
+    groups: [u32], color: [u32], alpha: [f32], thin: Thin, mut pick: [u16], mut count: [u32], sw: f32, seams: bool, mut pts: [f32], mut f: [f32], mut s: [f32], mut touched: [u64],
     mut dst: [u32], w: u32, h: u32,
 ) {
     let wf: f32 = (w - 2).to_f32()
@@ -288,8 +279,9 @@ pub fn fill_shapes(
                 if t[3] <= 1.0 || t[1] >= hf || t[2] <= 1.0 || t[0] >= wf { continue }
             }
             for r in first[i].to_u64()..first[i + 1].to_u64() {
-                let n: u64 = (rings[r + 1] - rings[r]).to_u64()
-                v.place(a, b, rings[r].to_u64(), rings[r + 1].to_u64(), gx, gy, mut pts)
+                let from: u64 = rings[r].to_u64()
+                let n: u64 = thin.line(a, b, r, from, rings[r + 1].to_u64(), mut pick, mut count)
+                v.place(a, b, from, pick, n, gx, gy, mut pts)
                 pts[2 * n] = pts[0]
                 pts[2 * n + 1] = pts[1]
                 if cut { trace_cut(mut f, mut s, mut touched, bw, sh, pts, n + 1, sw, sign[r], wf - gx, hf - gy) }

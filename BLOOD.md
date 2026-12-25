@@ -10,6 +10,7 @@ Heavy work in the site and the data pipeline, rewritten in [Blood](https://blood
 | -------------------- | ------------------------------------------------------------------------------------ |
 | `wasm/shapes.blood`  | filled outlines: signed-area coverage, merged sub-pixel edges, clipping to the frame |
 | `wasm/lines.blood`   | county, state and comparison lines by distance to the line                           |
+| `wasm/thin.blood`    | which points of a moving outline are needed at this zoom                             |
 | `wasm/circles.blood` | packed circles, comparison rings and the overlapping circles that mix in OKLab       |
 | `wasm/paint.blood`   | coverage to pixels, four at a time                                                   |
 | `wasm/exports.blood` | what JavaScript can call                                                             |
@@ -30,6 +31,7 @@ npm run test:wasm    # overlapping circles against the original JavaScript, byte
 - Overlapping circles are byte-identical to the original JavaScript.
 - Shapes, lines and circles in motion have slightly different edge pixels, because every anti-aliasing method rounds edges its own way. Chrome's software and GPU canvas also differ from each other.
 - What must not differ is the look of touching shapes. Chrome with a GPU takes 4 samples per pixel, so two shapes that share an edge fill it completely. Canvases that work with coverage blend one edge over the other, and a little background shows through as a faint line. The kernel can do both: a shape either takes the free part of a pixel first (`Paint.beside`), or is blended over what's there. `lookForSeams()` in `render.js` tries it on the browser's own canvas and picks.
+- Outlines in motion skip points that would move them by less than a tenth of a pixel at any moment of the transition.
 - Lines have a rule of their own. Borders meet end to end, so where two overlap the stronger one counts. Comparison outlines are separate shapes that cross, and add up: a tangle of thin lines turns solid white, as it does on a canvas.
 
 ## Pipeline (native)

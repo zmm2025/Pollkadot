@@ -6,21 +6,23 @@ pub fn c_bounds(pts: [f32], start: [u32], mut out: [f32]) { bounds(pts, start, m
 @export("fill_shapes")
 pub fn c_fill_shapes(
     e: f32, k: f32, x: f32, y: f32, a: [f32], b: [f32], ba: [f32], bb: [f32], rings: [u32], first: [u32], sign: [f32],
-    order: [u32], groups: [u32], color: [u32], alpha: [f32], sw: f32, seams: u32, mut pts: [f32], mut f: [f32], mut s: [f32],
+    order: [u32], groups: [u32], color: [u32], alpha: [f32], most: f32, mut pick: [u16], mut count: [u32], sw: f32, seams: u32, mut pts: [f32], mut f: [f32], mut s: [f32],
     mut touched: [u64], mut dst: [u32], w: u32, h: u32,
 ) {
     fill_shapes(
-        View { e: e, k: k, x: x, y: y }, a, b, ba, bb, rings, first, sign, order, groups, color, alpha, sw, seams != 0, mut pts, mut f,
+        View { e: e, k: k, x: x, y: y }, a, b, ba, bb, rings, first, sign, order, groups, color, alpha, Thin { most: most }, mut pick,
+        mut count, sw, seams != 0, mut pts, mut f,
         mut s, mut touched, mut dst, w, h,
     )
 }
 
 @export("trace_lines")
 pub fn c_trace_lines(
-    e: f32, k: f32, x: f32, y: f32, a: [f32], b: [f32], ba: [f32], bb: [f32], start: [u32], list: [u32], closed: u32, r: f32,
+    e: f32, k: f32, x: f32, y: f32, a: [f32], b: [f32], ba: [f32], bb: [f32], start: [u32], list: [u32], most: f32,
+    mut pick: [u16], mut count: [u32], closed: u32, r: f32,
     slack: f32, mut t: [f32], mut rows: [u64], mut s: [f32], mut touched: [u64], w: u32, h: u32, sh: u32,
 ) {
-    trace_lines(View { e: e, k: k, x: x, y: y }, a, b, ba, bb, start, list, closed != 0, r, slack, mut t, mut rows,
+    trace_lines(View { e: e, k: k, x: x, y: y }, a, b, ba, bb, start, list, Thin { most: most }, mut pick, mut count, closed != 0, r, slack, mut t, mut rows,
         mut s, mut touched, w, h, sh)
 }
 
