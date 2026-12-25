@@ -18,21 +18,23 @@ const built = join(root, 'site', 'map.wasm');
 const record = join(source, 'build.json');
 const sha = data => createHash('sha256').update(data).digest('hex');
 const blood = process.env.BLOOD || 'blood';
+const command = ['build', 'map', '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib'];
 
-// The same on every system, whatever line endings the checkout uses.
+// Covers the source files and how they are built. The same on every system, whatever line endings the checkout uses.
 function sourceHash() {
-  const files = readdirSync(source)
+  const files = readdirSync(source, { recursive: true })
+    .map(f => f.replace(/\\/g, '/'))
     .filter(f => /^\w.*\.blood$/.test(f)) // not Blood's own .blood folder
     .sort();
-  return sha(files.map(f => `${f}\n${readFileSync(join(source, f), 'utf8').replace(/\r\n/g, '\n')}`).join('\n'));
+  const texts = files.map(f => `${f}\n${readFileSync(join(source, f), 'utf8').replace(/\r\n/g, '\n')}`);
+  return sha([command.join(' '), ...texts].join('\n'));
 }
 const version = () => {
   const r = spawnSync(blood, ['--version'], { encoding: 'utf8' });
   return r.status === 0 ? r.stdout.trim().split(' ')[1] : null;
 };
 function compile(out) {
-  const args = ['build', 'map', '--target', 'wasm32-unknown-unknown', '--emit', 'cdylib', '-o', out];
-  const r = spawnSync(blood, args, { cwd: source, stdio: ['ignore', 'inherit', 'inherit'] });
+  const r = spawnSync(blood, [...command, '-o', out], { cwd: source, stdio: ['ignore', 'inherit', 'inherit'] });
   if (r.status !== 0) fail('Blood could not build the kernel.');
 }
 function fail(message) {
