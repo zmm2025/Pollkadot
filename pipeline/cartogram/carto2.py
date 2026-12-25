@@ -18,11 +18,15 @@ Options
   --init file.npz  start from another cartogram's vertex positions (warm start)
   --jobs file      make many maps in one run: one "weights.csv out.npz [options]" per line,
                    which goes much faster than one run each. --out-dir puts them elsewhere.
+                   Other options next to --jobs hold for every line that doesn't set them.
 usage: carto2.py topo.pkl weights.csv out.npz --mode free|staged|anchored [--init X.npz] [--iters N] [--grid G]
        carto2.py topo.pkl --jobs pipeline/cartogram/maps.txt [--out-dir DIR]
 
 When the compiled solver is built (pipeline/native), it does the work and this file only reads
 the inputs and saves the result. POLLKADOT_NATIVE=0 runs the Python below, which is the reference.
+free and staged give the same files either way. anchored doesn't: the compiled solver closes each
+state with a different (equally tight) linear solve, so vertices differ a little. Grids other than
+the default always run in Python, because the compiled cosine transform isn't exact for them.
 """
 import pickle, sys, time, csv, argparse, os
 import numpy as np
@@ -68,42 +72,50 @@ def solve_native(a, P, say=print, threads=None):
                          taper=a.taper, init=init, start=start, threads=threads)
     if r is None: return False
     for k, tag in enumerate(tags):
-        say(f'{tag} {nums[k]+1}: sigma {sig[k]:.2f} steps {r["steps"][k]} weighted|err| {r["hist"][k][0]:.4f} median {r["hist"][k][1]:.4f} ({r["secs"][k]:.1f}s)')
+        cg = ''
+        if tag == 'S2' and closed:   # the same report as the Python: info 0 means the linear solve converged
+            n = int(r['rounds'][nums[k]]); info = n if n >= 20000 else 0; cg = f'   [cg {n} rounds info {info}]'
+            if info: say(f'WARNING: the linear solve stopped after {n} rounds without converging')
+        say(f'{cg}{tag} {nums[k]+1}: sigma {sig[k]:.2f} steps {r["steps"][k]} weighted|err| {r["hist"][k][0]:.4f} median {r["hist"][k][1]:.4f} ({r["secs"][k]:.1f}s)')
     if staged and closed and s1: np.save(s1file, dict(g=r['s1_xy'], offs=r['s1_offs'], flag=r['s1_flag'].astype(np.int8)))
     if a.keep_best and not staged: say(f'keeping best iterate: weighted|err| {r["final"][0]:.4f}')
     np.savez_compressed(a.out, xy=r['xy'], err=r['err'], hist=r['hist'])
     if not os.path.exists('data/cartograms/base.npz'): np.savez_compressed('data/cartograms/base.npz', base_xy=r['base_xy'], base_offs=r['base_offs'])
     say(f'final {r["final"][1]} {r["final"][2]}'); return True
 
+def options(a):
+    """The command line options that ask for the same map as a."""
+    given = dict(mode=a.mode, iters=a.iters, grid=a.grid, s1iters=a.s1iters, s3iters=a.s3iters, taper=a.taper)
+    return [w for k, v in given.items() for w in (f'--{k}', str(v))] + (['--init', a.init] if a.init else []) + (['--keep-best'] if a.keep_best else [])
+
 def run_jobs():
-    """Makes every map in the jobs file, a few at a time. A map waits for the one it starts from."""
-    import shlex, subprocess
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Event
-    jobs = []
+    """Makes every map in the jobs file, a few at a time, each after the map it starts from."""
+    import shlex, subprocess, jobs
+    from threading import Lock
+    todo = []; shared = {**vars(A_), 'jobs': None, 'out_dir': None, 'weights': None, 'out': None}
     for line in open(A_.jobs, encoding='utf-8'):
         words = shlex.split(line, comments=True)
         if not words: continue
-        a = ap.parse_args([A_.topo, *words])
+        a = ap.parse_args([A_.topo, *words], argparse.Namespace(**shared))
+        if not a.out: ap.error(f'{A_.jobs}: "{line.strip()}" needs weights.csv and out.npz')
         if A_.out_dir: os.makedirs(A_.out_dir, exist_ok=True); a.out = os.path.join(A_.out_dir, os.path.basename(a.out))
-        jobs.append((a, words))
-    ready = {os.path.abspath(a.out): Event() for a, _ in jobs}; cpus = os.cpu_count() or 1; wide = max(1, min(4, cpus//3))
+        todo.append(a)
+    cpus = os.cpu_count() or 1; wide = max(1, min(4, cpus//3)); one_python = Lock()   # Python needs a lot of memory
     # reading, solving and compressing all happen outside Python's lock, so threads are enough
-    def one(job):
-        a, words = job; t = time.time(); lines = []
-        try:
-            wait = ready.get(os.path.abspath(a.init)) if a.init else None
-            if wait: wait.wait()
-            ok = solve_native(a, read_weights(a.weights), lines.append, threads=-(-cpus//wide))
-            if not ok:
-                cmd = [sys.executable, '-P', os.path.abspath(__file__), A_.topo, words[0], a.out, *words[2:]]
-                r = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace', env={**os.environ, 'POLLKADOT_NATIVE': '0'})
-                lines.append(r.stdout + r.stderr); ok = r.returncode == 0
-            if ok: print('\n'.join([f'== {a.out} ({time.time()-t:.1f}s)', *lines]), flush=True)
-            else: print('\n'.join([f'== {a.out} FAILED', *lines]), file=sys.stderr, flush=True)
-            return ok
-        finally: ready[os.path.abspath(a.out)].set()
-    with ThreadPoolExecutor(wide if native.program() else 1) as pool: return all(list(pool.map(one, jobs)))
+    def one(i):
+        a = todo[i]; t = time.time(); lines = []
+        ok = solve_native(a, read_weights(a.weights), lines.append, threads=-(-cpus//wide))
+        if not ok:
+            cmd = [sys.executable, '-P', os.path.abspath(__file__), A_.topo, a.weights, a.out, *options(a)]
+            with one_python: t = time.time(); r = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace', env={**os.environ, 'POLLKADOT_NATIVE': '0', 'PYTHONUTF8': '1'})
+            lines = [r.stdout + r.stderr]; ok = r.returncode == 0
+        print('\n'.join([f'== {a.out} ({time.time()-t:.1f}s)' if ok else f'== {a.out} FAILED', *lines]), file=sys.stdout if ok else sys.stderr, flush=True)
+        return ok
+    try: done = jobs.run([(a.out, a.init) for a in todo], one, wide)
+    except ValueError as e: sys.exit(f'{A_.jobs}: {e}')
+    for a, ok in zip(todo, done):
+        if not ok: print(f'NOT MADE: {a.out}' + (f', because {a.init} failed' if ok is None else ''), file=sys.stderr)
+    print(f'{done.count(True)} of {len(done)} maps made'); return all(done)
 
 if A_.jobs: sys.exit(0 if run_jobs() else 1)
 P_true = read_weights(A_.weights)
