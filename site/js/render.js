@@ -677,17 +677,20 @@ function settle() {
     if (mine !== settling) return;
     const from = performance.now(),
       was = ctx;
-    ctx = spare.getContext('2d');
-    if (!steps) {
-      ctx.globalAlpha = 1;
-      steps = paintBase(true);
-    }
     let step;
-    do {
-      step = steps.next(answer);
-      answer = undefined;
-    } while (!step.done && !step.value && performance.now() - from < 5);
-    ctx = was;
+    ctx = spare.getContext('2d');
+    try {
+      if (!steps) {
+        ctx.globalAlpha = 1;
+        steps = paintBase(true);
+      }
+      do {
+        step = steps.next(answer);
+        answer = undefined;
+      } while (!step.done && !step.value && performance.now() - from < 5);
+    } finally {
+      ctx = was;
+    }
     if (step.value) return void step.value.then(go, () => go(null));
     if (!step.done) return void setTimeout(go);
     [bcv, spare] = [spare, bcv];
