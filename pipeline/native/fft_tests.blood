@@ -1,0 +1,35 @@
+namespace native.fft
+
+/// The transform by its definition, for one input and with scipy's orthogonal first term.
+fn slowly(x: [f64], back: bool) -> Vec<f64> needs { Libm } {
+    let n: u64 = x.len()
+    let out: Vec<f64> = []
+    for k in 0..n {
+        let t: f64 = 0.0
+        for i in 0..n {
+            let (term, place) = if back { (i, k) } else { (k, i) }
+            let c: f64 = Libm.cos(3.141592653589793 * (term * (2 * place + 1)).to_f64() / (2 * n).to_f64())
+            t += 2.0 * x[i] * c * (if term == 0 { 0.7071067811865476 } else { 1.0 })
+        }
+        out.push(t)
+    }
+    out
+}
+
+test "every kind of length agrees with the definition of the transform" {
+    provide { Libm } {
+        for n in [64u64, 23, 30] {
+            let x: Vec<f64> = []
+            for i in 0..n { x.push((i * i % 17).to_f64() - 6.5) }
+            let p: Plan = Plan.new(n)
+            let s: Scratch = p.scratch()
+            for back in [false, true] {
+                let c: Vec<simd<f64, 4>> = []
+                for v in x { c.push(splat(v)) }
+                if back { p.dct3(mut c, mut s, 1.0) } else { p.dct2(mut c, mut s, 1.0) }
+                let want: Vec<f64> = slowly(x, back)
+                for i in 0..n { for lane in 0..4 { assert (std.simd.f64x4.to_array(c[i])[lane] - want[i]).abs() < 1e-10 } }
+            }
+        }
+    }
+}

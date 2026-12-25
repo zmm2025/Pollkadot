@@ -1,0 +1,103 @@
+namespace native.kdtree
+
+/// A small generator, so that the cases are the same everywhere.
+fn next(mut s: u64) -> u64 {
+    s = s ^ s << 13
+    s = s ^ s >> 7
+    s = s ^ s << 17
+    s
+}
+
+/// n values with PAD unused places around them. Few distinct values give many ties.
+fn values(mut s: u64, n: u64, distinct: u64) -> Vec<f64> {
+    let v: Vec<f64> = Vec.filled<f64>(n + 2 * PAD, 0.0)
+    for i in PAD..PAD + n { v[i] = (next(mut s) % distinct).to_f64() }
+    v
+}
+
+fn numbered(n: u64) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for i in 0..n + 2 * PAD { v.push(i.to_u32()) }
+    v
+}
+
+/// The one-at-a-time loop of libstdc++'s __unguarded_partition, which cut() has to reproduce.
+fn cut_simply(mut k: [f64], mut id: [u32], first: u64, last: u64) -> u64 {
+    let p: f64 = k[first - 1]
+    let i: u64 = first
+    let j: u64 = last
+    loop {
+        while k[i] < p { i += 1 }
+        j -= 1
+        while p < k[j] { j -= 1 }
+        if i >= j { return i }
+        let (a, b) = (k[i], id[i])
+        k[i] = k[j]
+        id[i] = id[j]
+        k[j] = a
+        id[j] = b
+        i += 1
+    }
+}
+
+test "partitioning 8 at a time makes the same swaps as one at a time" {
+    let s: u64 = 88172645463325252
+    for round in 0..600 {
+        let n: u64 = 4 + next(mut s) % 90
+        let k: Vec<f64> = values(mut s, n, if round % 3 == 0 { 5 } else { 1000000 })
+        // the caller puts a median of three first, so both searches always stop inside
+        let (lo, hi) = (PAD, PAD + n)
+        let (a, b, c) = (k[lo + 1], k[lo + n / 2], k[hi - 1])
+        let mid: f64 = std.f64.max(std.f64.min(a, b), std.f64.min(std.f64.max(a, b), c))
+        k[lo] = mid
+        let o: Vec<f64> = k.clone()
+        let id: Vec<u32> = numbered(n)
+        let k2: Vec<f64> = k.clone()
+        let id2: Vec<u32> = id.clone()
+        let got: u64 = cut(mut k, mut o, mut id, lo + 1, hi)
+        let want: u64 = cut_simply(mut k2, mut id2, lo + 1, hi)
+        assert got == want
+        for i in lo..hi { assert id[i] == id2[i] && k[i] == k2[i] && o[i] == k[i] }
+    }
+}
+
+test "select puts the right value in place, with lower ones before it" {
+    let s: u64 = 362436069
+    for round in 0..400 {
+        let n: u64 = 1 + next(mut s) % 200
+        let k: Vec<f64> = values(mut s, n, if round % 2 == 0 { 7 } else { 1000000 })
+        let o: Vec<f64> = k.clone()
+        let id: Vec<u32> = numbered(n)
+        let nth: u64 = PAD + next(mut s) % n
+        select(mut k, mut o, mut id, PAD, PAD + n, nth)
+        for i in PAD..PAD + n {
+            assert if i < nth { k[i] <= k[nth] } else { k[i] >= k[nth] }
+            assert o[i] == k[i]
+        }
+    }
+}
+
+test "the heap fallback leaves the lowest values in front, largest first" {
+    let s: u64 = 521288629
+    for _ in 0..300 {
+        let n: u64 = 2 + next(mut s) % 60
+        let m: u64 = 1 + next(mut s) % n
+        let k: Vec<f64> = values(mut s, n, 50)
+        let o: Vec<f64> = k.clone()
+        let id: Vec<u32> = numbered(n)
+        heap_select(mut k, mut o, mut id, PAD, m, PAD + n)
+        for i in PAD..PAD + m { assert k[i] <= k[PAD] }
+        for i in PAD + m..PAD + n { assert k[i] >= k[PAD] }
+        for i in PAD..PAD + n { assert o[i] == k[i] }
+    }
+}
+
+test "pairs in one leaf come out in the order of the points" {
+    let x: Vec<f64> = [3.0, 1.0, 2.0]
+    let y: Vec<f64> = [0.0, 0.0, 0.0]
+    let t: Tree = Tree.new()
+    t.build(x, y, 10.0, [true, true, true])
+    assert t.rank(0, 1) < t.rank(0, 2)
+    assert t.rank(0, 2) < t.rank(1, 2)
+    assert t.rank(2, 1) == t.rank(1, 2)
+}

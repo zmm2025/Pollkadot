@@ -1,0 +1,29 @@
+namespace native.simplify
+
+fn work() -> Work { Work { xs: [], ys: [], xd: [], yd: [], todo: [] } }
+
+test "points close to the line go, corners stay" {
+    let v: Vec<f64> = [0.0, 0.0, 1.0, 0.05, 2.0, 0.0, 2.05, 1.0, 2.0, 2.0]
+    let keep: Vec<u8> = Vec.filled<u8>(5, 0)
+    let w: Work = work()
+    w.arc_f64(v, 0.12, mut keep)
+    assert keep == [1u8, 0, 1, 0, 1]
+}
+
+test "a closed ring is split at its farthest point" {
+    let v: Vec<f64> = [0.0, 0.0, 4.0, 0.0, 4.0, 4.0, 0.0, 4.0, 0.0, 0.0]
+    let keep: Vec<u8> = Vec.filled<u8>(5, 0)
+    let w: Work = work()
+    w.arc_f64(v, 0.12, mut keep)
+    assert keep == [1u8, 1, 1, 1, 1]
+}
+
+test "the first of equally far points wins, in blocks of 8 too" {
+    let x: Vec<f32> = []
+    let y: Vec<f32> = []
+    for i in 0..40 { x.push(i.to_f32()); y.push(if i == 11 || i == 13 || i == 30 { 2.0 } else { 0.0 }) }
+    let (at, d) = off_f32(x, y, 1, 39, 0.0, 0.0, 39.0, 0.0, 39.0)
+    assert at == 11 && d == 2.0
+    let (after, _e) = off_f32(x, y, 12, 39, 0.0, 0.0, 39.0, 0.0, 39.0)
+    assert after == 13
+}
