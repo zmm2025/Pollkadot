@@ -436,7 +436,7 @@ export function markInteracting() {
     if (!scene.disp) return;
     if (motionReady()) {
       if (!scene.moving) settle();
-    } else if (inMotion || scene.disp.type === 'shape' || scene.disp.overlap > 0.001) requestDraw();
+    } else if (!scene.settled || inMotion || scene.disp.type === 'shape' || scene.disp.overlap > 0.001) requestDraw();
   }, 160);
 }
 // ---- contiguous: whole-map bitmap used while panning/zooming (always complete and exactly aligned) ----
@@ -484,7 +484,8 @@ const circlesFit = () => {
 };
 export const renderBase = () => run(paintBase());
 function* paintBase(spread) {
-  const { k, ox, oy } = T(),
+  const t = T(),
+    { k, ox, oy } = t,
     fromExtent = extentFits(),
     part = fromExtent ? 'lines' : 'all',
     ready = yield* gather(k, part, spread);
@@ -503,7 +504,7 @@ function* paintBase(spread) {
     ctx.drawImage(EXT.canvas, 0, 0);
   }
   ctx.setTransform(app.DPR * k, 0, 0, app.DPR * k, app.DPR * ox, app.DPR * oy);
-  paintScene(k, part, ready);
+  paintScene(k, part, ready, t);
   if (scene.disp.type === 'shape' && !scene.moving && !app.interacting) scheduleExtent();
 }
 // States whose counties are showing, each with its opacity, or null when the whole country shows.
@@ -680,7 +681,7 @@ export function draw() {
     return drawOverlay();
   }
   const { disp } = scene;
-  if (disp.type === 'circ' && disp.overlap > 0.001 && mixScale() < app.DPR) {
+  if (disp.type === 'circ' && disp.overlap > 0.001 && app.interacting && !scene.moving) {
     mixInWorkers(disp.c, mixScale(), t, mix => showMix(mix, t, disp), draw);
     return;
   }
@@ -689,7 +690,7 @@ export function draw() {
   drawMotion(describeFrame(t), parts => showFrame(parts, t), draw);
   if (!scene.moving && !app.interacting) settle();
 }
-// Shows overlapping circles that were mixed at a lower resolution for dragging or zooming.
+// Shows overlapping circles that the workers mixed while the visitor drags or zooms, with the lines drawn by the canvas.
 function showMix(mix, t, disp) {
   if (disp !== scene.disp || scene.moving) return; // there's a newer frame on its way
   ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -989,15 +990,15 @@ function describeFrame({ k, ox, oy }) {
       if (!app.hl && !scene.vis) return keep(countyShapes().every);
       return Uint32Array.from(countyRing.flatMap((rs, i) => (hf(i) < 0.5 ? [] : rs)));
     };
-    const outlines = (move, starts, list, width) =>
-      ops.push({ op: 'lines', a: keep(move.from), b: keep(move.to), at: move.at, starts, list, closed: st.gran === 'county', width: width * px, slack: 0.05, color: WHITE, alpha: white }); // prettier-ignore
+    const outlines = (move, starts, list, width, closed) =>
+      ops.push({ op: 'lines', a: keep(move.from), b: keep(move.to), at: move.at, starts, list, closed, width: width * px, slack: 0.05, color: WHITE, alpha: white }); // prettier-ignore
     const o = scene.outl;
-    if (scene.ringMove) outlines(scene.ringMove, keep(countyShapes().rings), shown(), 0.9);
+    if (scene.ringMove) outlines(scene.ringMove, keep(countyShapes().rings), shown(), 0.9, true);
     else if (o && disp.type === 'shape' && scene.dispL && scene.dispL.type === 'shape') {
-      if (o.gran === 'county' && scene.moving) outlines({ from: o.E, to: o.E, at: 0 }, keep(countyShapes().rings), shown(), 0.8); // prettier-ignore
+      if (o.gran === 'county' && scene.moving) outlines({ from: o.E, to: o.E, at: 0 }, keep(countyShapes().rings), shown(), 0.8, true); // prettier-ignore
       else {
         const l = o.gran === 'county' ? countyOutlines(o) : stateOutlines(o);
-        outlines({ from: l.at, to: l.at, at: 0 }, keepList(l.start), o.gran === 'county' ? shown() : keep(l.all), o.gran === 'county' ? 0.8 : 1.3); // prettier-ignore
+        outlines({ from: l.at, to: l.at, at: 0 }, keepList(l.start), o.gran === 'county' ? shown() : keep(l.all), o.gran === 'county' ? 0.8 : 1.3, o.gran === 'county'); // prettier-ignore
       }
     } else if (scene.ringC && disp.type === 'circ')
       ops.push({ op: 'rings', c: disp.c, r: scene.ringC, shown: alpha, width: 0.9 * px, least: still ? 0 : 0.6 * px, color: WHITE, alpha: white }); // prettier-ignore
