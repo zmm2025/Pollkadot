@@ -155,11 +155,11 @@ function mixCircles(c, RS) {
   return { w, h, parts: [{ image: img, x: 0, y: 0, clip: [0, 0, w, h] }] };
 }
 // Has the workers do what mixCircles does. They give the same bytes.
-const mixInWorkers = c =>
-  new Promise((done, failed) => {
-    const { width: w, height: h } = cv;
-    drawMotion({ w, h, ...T(), scale: app.DPR, raw: mixOp(c) }, parts => done({ w, h, parts }), failed);
-  });
+function mixInWorkers(c, RS, t, done, failed) {
+  const w = Math.round(app.W * RS),
+    h = Math.round(app.H * RS);
+  drawMotion({ w, h, ...t, scale: RS, raw: mixOp(c) }, parts => done({ w, h, parts }), failed);
+}
 // full resolution during shape transitions (a low-res pass reads as blur that snaps sharp at the end); reduced only while panning/zooming
 const mixScale = () => (app.interacting && !scene.moving ? Math.min(1, app.DPR) : app.DPR);
 let mixed = null; // scratch canvas for the mixed circles
@@ -533,15 +533,18 @@ function strokeLines(name, pos, all, perState, alpha, still, vs) {
 }
 // Zoomed in this far, the borders between counties show.
 const countyLines = z => z > 2.5 && st.gran === 'county';
-// Everything paintScene needs that takes long to work out: { groups, mix, outline }.
-function* gather(k, part, spread) {
+// Everything paintScene needs that takes long to work out: { groups, mix, outline }. `mix` is for circles already mixed.
+function* gather(k, part, spread, mix) {
   const ready = {},
     { disp } = scene,
     circles = disp.type === 'circ',
     still = !scene.moving;
   if (part === 'lines') {
   } else if (circles && disp.overlap > 0.001)
-    ready.mix = (spread && motionReady() && (yield mixInWorkers(disp.c))) || mixCircles(disp.c, mixScale());
+    ready.mix =
+      mix ||
+      (spread && motionReady() && (yield new Promise((...on) => mixInWorkers(disp.c, app.DPR, T(), ...on)))) ||
+      mixCircles(disp.c, mixScale());
   else if (still) ready.groups = yield* groupPaths(circles ? 'circ' : 'shape');
   if (part === 'fills') return ready;
   if (still && scene.lineShared && scene.lineAlpha > 0.01) {
@@ -560,7 +563,7 @@ function* gather(k, part, spread) {
   }
   return ready;
 }
-function paintScene(k, part, ready) {
+function paintScene(k, part, ready, t = T()) {
   const F = part !== 'lines',
     LN = part !== 'fills';
   // optional geographic state borders under circles
@@ -576,7 +579,6 @@ function paintScene(k, part, ready) {
   }
   if (!F) {
   } else if (scene.disp.type === 'circ' && scene.disp.overlap > 0.001) {
-    const t = T();
     drawCirclesBlended(ready.mix);
     ctx.setTransform(app.DPR * t.k, 0, 0, app.DPR * t.k, app.DPR * t.ox, app.DPR * t.oy);
   } else if (scene.disp.type === 'circ') {
@@ -677,10 +679,25 @@ export function draw() {
     renderBase();
     return drawOverlay();
   }
+  const { disp } = scene;
+  if (disp.type === 'circ' && disp.overlap > 0.001 && mixScale() < app.DPR) {
+    mixInWorkers(disp.c, mixScale(), t, mix => showMix(mix, t, disp), draw);
+    return;
+  }
   // the outline of what's selected, where this frame has it
   if (scene.moving && app.sel >= 0) Object.assign(t, { sel: app.sel, path: selPath(t.k) });
   drawMotion(describeFrame(t), parts => showFrame(parts, t), draw);
   if (!scene.moving && !app.interacting) settle();
+}
+// Shows overlapping circles that were mixed at a lower resolution for dragging or zooming.
+function showMix(mix, t, disp) {
+  if (disp !== scene.disp || scene.moving) return; // there's a newer frame on its way
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, bcv.width, bcv.height);
+  ctx.setTransform(app.DPR * t.k, 0, 0, app.DPR * t.k, app.DPR * t.ox, app.DPR * t.oy);
+  paintScene(t.k, 'all', run(gather(t.k, 'all', false, mix)), t);
+  inMotion = t;
+  drawOverlay();
 }
 // Draws the current state with the canvas, before returning.
 function drawStill() {
