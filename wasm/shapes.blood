@@ -244,12 +244,12 @@ priv fn side(mut f: [f32], mut s: [f32], mut touched: [u64], stride: i32, sh: u3
 /// Fills shapes in order, outlined in the same colour so no gaps show between them. `first` splits `rings` into shapes and
 /// `rings` splits the points into closed outlines, which move from `a` to `b`. `sign` turns each outline the right way
 /// around: positive for land, negative for holes. `groups` splits `order` into groups of shapes that are painted as one,
-/// in the colour and opacity of the first.
+/// in the colour and opacity of the first. `seams` is explained at `resolve`.
 /// `f`, `s` and `touched` must be zero, and are left so. The outermost pixels of the frame may be incomplete.
 @overflow(wrap)
 pub fn fill_shapes(
     v: View, a: [f32], b: [f32], ba: [f32], bb: [f32], rings: [u32], first: [u32], sign: [f32], order: [u32],
-    groups: [u32], color: [u32], alpha: [f32], sw: f32, least: f32, mut pts: [f32], mut f: [f32], mut s: [f32], mut touched: [u64],
+    groups: [u32], color: [u32], alpha: [f32], sw: f32, seams: bool, mut pts: [f32], mut f: [f32], mut s: [f32], mut touched: [u64],
     mut dst: [u32], w: u32, h: u32,
 ) {
     let wf: f32 = (w - 2).to_f32()
@@ -304,7 +304,7 @@ pub fn fill_shapes(
             let o: u64 = (y * bw).to_u64()
             let e: u64 = o + bw.to_u64()
             let l: u64 = ((y0 + y) * w.to_i32() + bx).to_u64()
-            resolve(mut f[o..e], mut s[o..e], mut dst[l..l + bw.to_u64()], t, sh, paint, cap, least)
+            resolve(mut f[o..e], mut s[o..e], mut dst[l..l + bw.to_u64()], t, sh, paint, cap, seams)
         }
     }
 }

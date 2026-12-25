@@ -9,8 +9,8 @@ pub fn mark(mut touched: [u64], sh: u32, y: i32, x0: i32, x1: i32) {
     touched[y.to_u64()] |= (all << a) & (all >> (63 - b))
 }
 
-/// Draws the line from (x0, y0) to (x1, y1) with round ends, `2 * r` wide, into the line buffer. Where lines overlap,
-/// the buffer keeps the higher coverage, so a line that crosses or folds over itself is as dark as a single one.
+/// Draws the line from (x0, y0) to (x1, y1) with round ends, `2 * r` wide, into a line buffer. Where the parts of a line
+/// overlap, the buffer keeps the higher coverage, so its corners are as dark as the rest of it.
 @inline(always) @overflow(wrap)
 priv fn segment(
     mut s: [f32], mut touched: [u64], w: i32, h: i32, sh: u32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32,
@@ -71,12 +71,107 @@ priv fn segment(
     }
 }
 
+/// Draws one line, through points `from..to` on their way from `a` to `b`. Runs of points that stay within `slack` pixels
+/// of a straight line become one.
+@inline(never) @overflow(wrap)
+priv fn polyline(
+    v: View, a: [f32], b: [f32], from: u64, to: u64, closed: bool, r: f32, slack: f32, mut s: [f32], mut touched: [u64],
+    w: i32, h: i32, sh: u32,
+) {
+    let fx: f32 = (a[2 * from] + (b[2 * from] - a[2 * from]) * v.e) * v.k + v.x
+    let fy: f32 = (a[2 * from + 1] + (b[2 * from + 1] - a[2 * from + 1]) * v.e) * v.k + v.y
+    // (px, py) is where the straight run started and (qx, qy) the last point on it. Every point on the way narrows the
+    // wedge from (ux, uy) to (wx, wy) of directions that pass within `slack` of all of them.
+    let px: f32 = fx
+    let py: f32 = fy
+    let qx: f32 = fx
+    let qy: f32 = fy
+    let open: bool = true
+    let ux: f32 = 0.0
+    let uy: f32 = 0.0
+    let wx: f32 = 0.0
+    let wy: f32 = 0.0
+    for k in from + 1..to {
+        let x: f32 = (a[2 * k] + (b[2 * k] - a[2 * k]) * v.e) * v.k + v.x
+        let y: f32 = (a[2 * k + 1] + (b[2 * k + 1] - a[2 * k + 1]) * v.e) * v.k + v.y
+        let dx: f32 = x - px
+        let dy: f32 = y - py
+        // A point beside the wedge, or one that turns back, ends the run at the point before it.
+        let far: f32 = dx * dx + dy * dy
+        let gx: f32 = qx - px
+        let gy: f32 = qy - py
+        if !open && (ux * dy - uy * dx < 0.0 || wx * dy - wy * dx > 0.0 || far < gx * gx + gy * gy) {
+            segment(mut s, mut touched, w, h, sh, px, py, qx, qy, r)
+            px = qx
+            py = qy
+            dx = x - px
+            dy = y - py
+            far = dx * dx + dy * dy
+            open = true
+        }
+        if far > slack * slack {
+            // the directions that pass this point on either side at distance `slack`
+            let t: f32 = slack / (far - slack * slack).sqrt()
+            let ax: f32 = dx + dy * t
+            let ay: f32 = dy - dx * t
+            let bx: f32 = dx - dy * t
+            let by: f32 = dy + dx * t
+            if open || ux * ay - uy * ax > 0.0 {
+                ux = ax
+                uy = ay
+            }
+            if open || wx * by - wy * bx < 0.0 {
+                wx = bx
+                wy = by
+            }
+            open = false
+        }
+        qx = x
+        qy = y
+    }
+    segment(mut s, mut touched, w, h, sh, px, py, qx, qy, r)
+    if closed { segment(mut s, mut touched, w, h, sh, qx, qy, fx, fy, r) }
+}
+
+/// Adds the line drawn in `t`, `bw` x `bh` pixels, to the line buffer at (x, y), and clears `t`. Two lines that cross
+/// cover more of a pixel than either of them.
+@inline(never) @overflow(wrap)
+priv fn join(
+    mut t: [f32], mut rows: [u64], bw: i32, bh: i32, bsh: u32, mut s: [f32], mut touched: [u64], w: i32, sh: u32, x: i32, y: i32,
+) {
+    let zero: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    for row in 0..bh {
+        let left: u64 = rows[row.to_u64()]
+        if left == 0 { continue }
+        rows[row.to_u64()] = 0
+        while left != 0 {
+            let c: i32 = std.u64.trailing_zeros(left).to_i32() << bsh.to_i32()
+            let e: i32 = c + (1 << bsh.to_i32())
+            left &= left - 1
+            mark(mut touched, sh, y + row, x + c, x + e)
+            let i: u64 = (row * bw + c).to_u64()
+            let o: u64 = ((y + row) * w + x + c).to_u64()
+            while c < e {
+                let p: simd<f32, 4> = std.simd.f32x4.load_slice(t, i)
+                let q: simd<f32, 4> = std.simd.f32x4.load_slice(s, o)
+                std.simd.f32x4.store_slice(p + q - p * q, mut s, o)
+                std.simd.f32x4.store_slice(zero, mut t, i)
+                i += 4
+                o += 4
+                c += 4
+            }
+        }
+    }
+}
+
 /// Draws lines into the line buffer. `list` picks them, `start` splits the points into lines, which move from `a` to `b`.
-/// `box_a` and `box_b` hold their bounds. Runs of points that stay within `slack` pixels of a straight line become one.
+/// `box_a` and `box_b` hold their bounds. Open lines are borders that meet at their ends, and are drawn as if they were one.
+/// Closed ones are shapes of their own, which add up where they cross. Those are drawn one by one in `t` and `rows`, which
+/// must be zero and are left so.
 @overflow(wrap)
 pub fn trace_lines(
     v: View, a: [f32], b: [f32], box_a: [f32], box_b: [f32], start: [u32], list: [u32], closed: bool, r: f32, slack: f32,
-    mut s: [f32], mut touched: [u64], w: u32, h: u32, sh: u32,
+    mut t: [f32], mut rows: [u64], mut s: [f32], mut touched: [u64], w: u32, h: u32, sh: u32,
 ) {
     let reach: f32 = r + 0.5
     for j in 0..list.len() {
@@ -85,58 +180,22 @@ pub fn trace_lines(
         if q[2] + reach <= 0.0 || q[3] + reach <= 0.0 || q[0] - reach >= w.to_f32() || q[1] - reach >= h.to_f32() { continue }
         let from: u64 = start[c].to_u64()
         let to: u64 = start[c + 1].to_u64()
-        let fx: f32 = (a[2 * from] + (b[2 * from] - a[2 * from]) * v.e) * v.k + v.x
-        let fy: f32 = (a[2 * from + 1] + (b[2 * from + 1] - a[2 * from + 1]) * v.e) * v.k + v.y
-        // (px, py) is where the straight run started and (qx, qy) the last point on it. Every point on the way narrows the
-        // wedge from (ux, uy) to (wx, wy) of directions that pass within `slack` of all of them.
-        let px: f32 = fx
-        let py: f32 = fy
-        let qx: f32 = fx
-        let qy: f32 = fy
-        let open: bool = true
-        let ux: f32 = 0.0
-        let uy: f32 = 0.0
-        let wx: f32 = 0.0
-        let wy: f32 = 0.0
-        for k in from + 1..to {
-            let x: f32 = (a[2 * k] + (b[2 * k] - a[2 * k]) * v.e) * v.k + v.x
-            let y: f32 = (a[2 * k + 1] + (b[2 * k + 1] - a[2 * k + 1]) * v.e) * v.k + v.y
-            let dx: f32 = x - px
-            let dy: f32 = y - py
-            // A point beside the wedge, or one that turns back, ends the run at the point before it.
-            let far: f32 = dx * dx + dy * dy
-            let gx: f32 = qx - px
-            let gy: f32 = qy - py
-            if !open && (ux * dy - uy * dx < 0.0 || wx * dy - wy * dx > 0.0 || far < gx * gx + gy * gy) {
-                segment(mut s, mut touched, w.to_i32(), h.to_i32(), sh, px, py, qx, qy, r)
-                px = qx
-                py = qy
-                dx = x - px
-                dy = y - py
-                far = dx * dx + dy * dy
-                open = true
-            }
-            if far > slack * slack {
-                // the directions that pass this point on either side at distance `slack`
-                let t: f32 = slack / (far - slack * slack).sqrt()
-                let ax: f32 = dx + dy * t
-                let ay: f32 = dy - dx * t
-                let bx: f32 = dx - dy * t
-                let by: f32 = dy + dx * t
-                if open || ux * ay - uy * ax > 0.0 {
-                    ux = ax
-                    uy = ay
-                }
-                if open || wx * by - wy * bx < 0.0 {
-                    wx = bx
-                    wy = by
-                }
-                open = false
-            }
-            qx = x
-            qy = y
+        if !closed {
+            polyline(v, a, b, from, to, false, r, slack, mut s, mut touched, w.to_i32(), h.to_i32(), sh)
+            continue
         }
-        segment(mut s, mut touched, w.to_i32(), h.to_i32(), sh, px, py, qx, qy, r)
-        if closed { segment(mut s, mut touched, w.to_i32(), h.to_i32(), sh, qx, qy, fx, fy, r) }
+        // the line's own part of the frame: a whole number of blocks wide, with room for the 4 pixels drawn at a time
+        let x: i32 = std.f32.max(0.0, q[0] - reach).to_i32()
+        let y: i32 = std.f32.max(0.0, q[1] - reach).to_i32()
+        let wide: i32 = std.f32.min(w.to_f32(), q[2] + reach + 1.0).to_i32() + 4 - x
+        let bh: i32 = std.f32.min(h.to_f32(), q[3] + reach + 1.0).to_i32() - y
+        let bsh: u32 = 2
+        while (wide >> bsh.to_i32()) >= 63 { bsh += 1 }
+        let mask: i32 = (1 << bsh.to_i32()) - 1
+        let bw: i32 = (wide + mask) & ~mask
+        if x + bw > w.to_i32() { x = w.to_i32() - bw }
+        let own: View = View { e: v.e, k: v.k, x: v.x - x.to_f32(), y: v.y - y.to_f32() }
+        polyline(own, a, b, from, to, true, r, slack, mut t, mut rows, bw, bh, bsh)
+        join(mut t, mut rows, bw, bh, bsh, mut s, mut touched, w.to_i32(), sh, x, y)
     }
 }

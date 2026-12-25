@@ -6,7 +6,8 @@
 //   shapes   filled outlines with a thin line around them in the same colour: a, b, at, starts (first point of each shape),
 //            rings, first (first ring of each shape), sign, order, groups, color, alpha, stroke, seams (true to let what's
 //            behind shine through a little where two shapes touch, as some browsers do)
-//   lines    lines of one colour, all in one layer: a, b, at, starts, list, closed, width, slack, color, alpha
+//   lines    lines of one colour, all in one layer: a, b, at, starts, list, closed, width, slack, color, alpha. Closed lines are
+//            shapes of their own, open ones are borders that meet at their ends
 //   circles  filled circles: c, color, alpha
 //   rings    circle outlines of one colour: c, r, shown, width, least, color, alpha
 //   blend    overlapping circles that mix: c, votes, value, none, alpha, lut, blank
@@ -129,7 +130,7 @@ export class Painter {
           layer = cut(this.buf.mix, n);
         new Uint32Array(this.k.fn.memory.buffer, layer.p, n).fill(0);
         this.k.call('fill_shapes', ...view, this.in(a), this.in(b), this.box(a, op.starts), this.box(b, op.starts),
-          this.in(op.rings), this.in(op.first), this.in(op.sign), this.in(op.order), this.in(op.groups), this.in(op.color), this.in(op.alpha), op.stroke, op.seams ? 1 : 1 / 512,
+          this.in(op.rings), this.in(op.first), this.in(op.sign), this.in(op.order), this.in(op.groups), this.in(op.color), this.in(op.alpha), op.stroke, op.seams ? 1 : 0,
           this.points, this.buf.fill, this.buf.edge, rows, layer, width, height); // prettier-ignore
         this.k.call('lay', layer, px);
       } else if (op.op === 'circles') {
@@ -144,7 +145,7 @@ export class Painter {
         if (op.op === 'lines') {
           const { a, b } = op;
           this.k.call('trace_lines', ...view, this.in(a), this.in(b), this.box(a, op.starts), this.box(b, op.starts),
-            this.in(op.starts), this.in(op.list), op.closed ? 1 : 0, half, op.slack, line, lineRows, width, height, shift); // prettier-ignore
+            this.in(op.starts), this.in(op.list), op.closed ? 1 : 0, half, op.slack, this.buf.fill, rows, line, lineRows, width, height, shift); // prettier-ignore
         } else {
           const c = this.in(op.c),
             r = this.in(op.r);

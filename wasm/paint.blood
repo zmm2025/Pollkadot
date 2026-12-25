@@ -67,12 +67,12 @@ pub fn Paint.over(p: Paint, mut d: [u32], i: u64, q: simd<u32, 4>) {
 
 /// Paints 4 pixels, `q` / 256 opaque, leaving `clear` of each. Covers what was there only where there is no room beside it.
 @inline(always) @overflow(wrap)
-priv fn Paint.beside(p: Paint, mut d: [u32], i: u64, q: simd<u32, 4>, clear: simd<f32, 4>, floor: simd<f32, 4>) {
+priv fn Paint.beside(p: Paint, mut d: [u32], i: u64, q: simd<u32, 4>, clear: simd<f32, 4>) {
     let m: simd<u32, 4> = std.simd.u32x4.splat(0x00ff00ff)
     let half: simd<u32, 4> = std.simd.u32x4.splat(0x00800080)
     let eight: simd<u32, 4> = std.simd.u32x4.splat(8)
     let o: simd<u32, 4> = std.simd.u32x4.load_slice(d, i)
-    let had: simd<f32, 4> = std.simd.f32x4.max(floor, real(o >> std.simd.u32x4.splat(24)) * std.simd.f32x4.splat(0.003921569))
+    let had: simd<f32, 4> = std.simd.f32x4.max(std.simd.f32x4.splat(0.002), real(o >> std.simd.u32x4.splat(24)) * std.simd.f32x4.splat(0.003921569))
     // rounded down, so that two parts never add up to more than a whole
     let left: simd<f32, 4> = std.simd.f32x4.min(clear / had, std.simd.f32x4.splat(1.0))
     let r: simd<u32, 4> = weights(left - std.simd.f32x4.splat(0.00195))
@@ -84,15 +84,18 @@ priv fn Paint.beside(p: Paint, mut d: [u32], i: u64, q: simd<u32, 4>, clear: sim
 /// Turns one row of a shape's buffers into coverage, paints it over `d` and clears it.
 /// `f` holds differences whose running sum is the fill's coverage, `s` the outline's coverage, at most `cap`.
 /// `touched` has a bit for each block of `1 << sh` pixels where either holds something.
-/// Where a shape covers part of a pixel, it takes the part nothing covers yet before it hides what is there, so shapes
-/// that share an edge leave no gap. `least` is the smallest coverage to assume there already: 1 turns that off.
+/// There are two ways to paint a pixel that is partly covered, to look like the browser's own canvas:
+/// - with `seams`, the fill and then the outline are blended over what is there, so between two shapes that share an edge
+///   some of the background shows through
+/// - without, a shape takes the part of the pixel nothing covers yet before it hides anything, so nothing shows through.
+///   Half of the outline lies inside the shape and adds nothing.
 @overflow(wrap)
-pub fn resolve(mut f: [f32], mut s: [f32], mut d: [u32], touched: u64, sh: u32, paint: Paint, cap: f32, least: f32) {
+pub fn resolve(mut f: [f32], mut s: [f32], mut d: [u32], touched: u64, sh: u32, paint: Paint, cap: f32, seams: bool) {
     let one: simd<f32, 4> = std.simd.f32x4.splat(1.0)
     let zero: simd<f32, 4> = std.simd.f32x4.splat(0.0)
     let most: simd<f32, 4> = std.simd.f32x4.splat(cap)
     let full: simd<u32, 4> = std.simd.u32x4.splat(256)
-    let floor: simd<f32, 4> = std.simd.f32x4.splat(least)
+    let half: simd<f32, 4> = std.simd.f32x4.splat(0.5)
     let sum: simd<f32, 4> = zero
     let at: u64 = 0
     let left: u64 = touched
@@ -123,14 +126,16 @@ pub fn resolve(mut f: [f32], mut s: [f32], mut d: [u32], touched: u64, sh: u32, 
             let w: [f32; 4] = std.simd.f32x4.to_array(v)
             v = v + std.simd.f32x4.from_array([0.0, 0.0, w[0], w[1]]) + sum
             sum = std.simd.f32x4.splat(std.simd.f32x4.lane(v, 3))
-            let g: simd<f32, 4> = std.simd.f32x4.min(std.simd.f32x4.max(v, zero - v), one) * paint.alpha
-            let h: simd<f32, 4> = std.simd.f32x4.min(std.simd.f32x4.load_slice(s, at), most) * paint.alpha
-            let clear: simd<f32, 4> = (one - g) * (one - h)
+            let g: simd<f32, 4> = std.simd.f32x4.min(std.simd.f32x4.max(v, zero - v), one)
+            let h: simd<f32, 4> = std.simd.f32x4.min(std.simd.f32x4.load_slice(s, at), most)
+            let clear: simd<f32, 4> = if seams { (one - g * paint.alpha) * (one - h * paint.alpha) }
+                else { one - std.simd.f32x4.min(g + h * half, one) * paint.alpha }
             let q: simd<u32, 4> = weights(one - clear)
             std.simd.f32x4.store_slice(zero, mut f, at)
             std.simd.f32x4.store_slice(zero, mut s, at)
             if std.simd.boolx4.all(q == full) { std.simd.u32x4.store_slice(paint.px, mut d, at) }
-            else { paint.beside(mut d, at, q, clear, floor) }
+            else if seams { paint.over(mut d, at, q) }
+            else { paint.beside(mut d, at, q, clear) }
             at += 4
         }
     }
