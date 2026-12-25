@@ -10,7 +10,7 @@ let wanted = null, // newest frame waiting for the workers
   serial = 0,
   idle = []; // callbacks for when nothing is being drawn
 
-// Starts the workers. Drawing in more than 4 doesn't get faster, and one core stays free for the page itself.
+// Starts the workers: at most 4, and one core stays free for the page itself.
 export async function startMotion() {
   if (typeof Worker === 'undefined') return;
   const module = await fetchKernel();

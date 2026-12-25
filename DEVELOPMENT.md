@@ -62,7 +62,9 @@ pipeline/
     medsl/                 ← MEDSL precinct/county returns → data/results/
     metrics/               ← USDA ERS education, BEA GDP → data/metrics/
     places/                ← Census ACS largest cities per county and state → data/places/
-  tests/                   ← Playwright UI checks (sweep.js, pantest.js, exptest.js)
+  native/                  ← Blood source of the compiled solver, circle packer and outline simplifier
+  tests/                   ← Playwright UI checks (sweep.js, pantest.js, exptest.js), and native_check.py
+                             and jobs_check.py for the compiled steps
 data/
   pop/ results/ metrics/ places/ ← cleaned county tables (each has its own README with provenance + hashes)
   raw/                     ← dataverse_lock.csv (exact inputs + checksums), state/ (official files behind the patches)
@@ -107,10 +109,24 @@ python -P pipeline/cartogram/weights.py # area weights (needs build/payload.b64 
 python -P pipeline/build_data2.py       # -> site/data/core.bin, places.bin, v/*.bin, c/*.bin
 ```
 
+**Faster rebuilds** (optional): with [Blood](https://blood-lang.org) installed, `python -P pipeline/native/build.py` compiles the slow steps into `build/native/`. `carto2.py`, `build_circles.py`, `simplify.py`, `build_data.py` and `build_data2.py` use the program when it's there, and give the same files either way. The exceptions are `carto2.py --mode anchored`, which differs by about 0.0001 map units, and any `--grid` other than the normal one, which still runs in Python. Build it again after changing `pipeline/native/`, since an outdated program isn't used. `POLLKADOT_NATIVE=0` turns it off, and `python -P pipeline/tests/native_check.py` compares the two. See [BLOOD.md](BLOOD.md).
+
 **New years or new weights** also need cartograms and circles (minutes per cartogram):
 
 1. **Geometry** (rarely): `geo.py <shp> <dbf> <out.pkl>`, then `simplify.py <in> <out> <tol>` → `data/geometry/topo_s.pkl` (Census `cb_2019_us_county_500k`).
-2. **Cartograms**: `carto2.py data/geometry/topo_s.pkl <weights.csv> data/cartograms/contig_<metric>_<year>.npz --mode free --init <start.npz> --iters 6 --keep-best`. Each new map starts from the nearest well-converged map of the same metric where one exists (population 2000–2006 from population 2008, Senate 2000–2014 from Senate 2016, GDP 2001–2006 from GDP 2008, education 2000 from education 2008–12, `--iters 12` for GDP and education); votes cast and electoral votes start from that year's population map (votes `--iters 12`). Free flow at the finest scale improves for a few iterations and then slowly drifts, so `--keep-best` saves the most accurate iterate. Each output keeps its error history in `hist`. The 2008–2026 population and 2016–2026 Senate maps were made with `--mode anchored --iters 16` (a state-level stage, then a county stage inside closed state borders), but the current `carto2.py` no longer reproduces that county stage (its first county iteration lands at ~0.56 weighted error instead of the recorded ~0.20), so use warm starts until that is tracked down.
+2. **Cartograms**: `carto2.py data/geometry/topo_s.pkl <weights.csv> data/cartograms/contig_<metric>_<year>.npz --mode free --init <start.npz> --iters 6 --keep-best`. Each new map starts from the nearest well-converged map of the same metric where one exists (population 2000–2006 from population 2008, Senate 2000–2014 from Senate 2016, GDP 2001–2006 from GDP 2008, education 2000 from education 2008–12, `--iters 12` for GDP and education); votes cast and electoral votes start from that year's population map (votes `--iters 12`). Free flow at the finest scale improves for a few iterations and then slowly drifts, so `--keep-best` saves the most accurate iterate. Each output keeps its error history in `hist`.
+
+   The 2008–2026 population and 2016–2026 Senate maps were made with `--mode staged --iters 16`: 14 iterations on whole states, then 20 of one global flow at the finest blur. (`--mode anchored` keeps state borders closed during the county stage. No published map uses it.)
+
+   `pipeline/cartogram/maps.txt` lists how every map was made. This remakes them all, a few at a time:
+
+   ```bash
+   python -P pipeline/cartogram/carto2.py data/geometry/topo_s.pkl --jobs pipeline/cartogram/maps.txt --out-dir build/maps
+   ```
+
+   Other options next to `--jobs` hold for every line that doesn't set them. Maps that start from another map wait for it, and are skipped if it fails. Without `--out-dir`, the new maps replace the ones in `data/` and also start from each other, so more of them come out different.
+
+   Made this way, the maps for years before 2008, the Senate maps up to 2014, and votes cast in 2012, 2020 and 2024 come out byte for byte. The population maps from 2008 on and the Senate maps from 2016 on match to 0.0001 map units, except Senate 2024 (0.3). The 18 other maps are from the first version of the site, and today's inputs or code no longer give the same shapes: a typical vertex moves between 0.003 and 13 map units, depending on the map, and at most 39 (GDP 2008). They were saved without `--keep-best`.
 3. **Circles**: `build_circles.py` (uses `dorling.py`) adds layouts for any new keys → `data/circles/`. Existing scales in `circle_meta.json` are kept so earlier layouts stay valid.
 4. **Site data** as above.
 
@@ -168,13 +184,13 @@ Code is formatted with Prettier (`npm run format`, settings in `.prettierrc.json
 - **Loading**: `getBin(path)` fetches a `.bin` and gunzips it with `DecompressionStream`. `core.bin` loads first, then shape variants and circle layouts load lazily when needed. `places.bin` (the tooltip's city list) loads after the first map is drawn; until it arrives, or if it fails, the tooltip just has no city list.
 - **Geometry**: one shared-arc topology. Each variant (geographic or a contiguous cartogram) is just a vertex array on the same arcs, so morphing is a per-vertex lerp. Simplification is the union of DP masks across all variants, so every variant uses the same point set.
 - **Projection**: Census Albers USA (d3-style composite), precomputed in the pipeline.
-- **Rendering**: Canvas2D for the still map, and the drawing kernel in workers while it moves.
-  - **In motion** (transitions, panning, zooming), `draw()` describes the frame (`describeFrame`) and the paint workers draw it with `map.wasm`. `paintScene` and `describeFrame` must stay in step: whatever one draws, the other has to draw too. Without workers, WebAssembly or SIMD, `motionReady()` stays false and `paintScene` draws moving frames as well, with the cheaper paths below. See [BLOOD.md](BLOOD.md).
+- **Rendering**: Canvas2D for the still map and for most dragging and zooming, and the drawing kernel in workers for transitions.
+  - **In motion** (transitions, and zooming or panning when there's no ready-made picture yet), `draw()` describes the frame (`describeFrame`) and the paint workers draw it with `map.wasm`. `paintScene` and `describeFrame` must stay in step: whatever one draws, the other has to draw too. Without workers, WebAssembly or SIMD, `motionReady()` stays false and `paintScene` draws moving frames as well, with the cheaper paths below. See [BLOOD.md](BLOOD.md).
   - **When it stops**, the last frame from the workers stays up while `settle()` works out the still map (`gather`) in steps of at most 5 ms, then paints it with the canvas and swaps it in. `scene.moving` is true during a transition, and `pollkadot.animating` stays true until the still map is up, which is what the tests wait for. All canvas calls of one picture have to be in one task: with a GPU, Chrome finishes a canvas after every task, and edges on either side of that come out differently.
   - `lookForSeams()` checks once whether the browser's canvas leaves faint lines between shapes that touch, and the kernel does the same.
   - `renderBase`/`paintScene(k, part, ready)` draws fills grouped by color into cached `Path2D`s (`groupPaths`), then white lines.
   - In contiguous mode, panning and zooming reuse a whole-map extent bitmap for fills (`buildExtent`/`EXT`) and stroke lines live, so the bitmap never drifts out of alignment.
-  - **Circles in place** blends overlaps per pixel in OKLab, weighted by votes (`drawCirclesBlended`, lower resolution while interacting).
+  - **Circles in place** blends overlaps per pixel in OKLab, weighted by votes (`drawCirclesBlended`, lower resolution while interacting, mixed in the workers by `mixInWorkers`).
   - Draws are coalesced with `requestDraw` (one per animation frame). `markInteracting` switches to the cheap paths while the user is interacting.
 - **Transitions**: `transitionTo()` picks a strategy (radii-only, stay, morph or fade) based on what changed. Rings/outlines come from `computeCompare`, `ringExpanded` and `outlineExpanded`.
 - **Color**: OKLab interpolation between fixed red and blue endpoints through a LUT.
@@ -192,7 +208,7 @@ npm install && npx playwright install chromium
 npm run serve &
 npm run check:imports # no import loops between modules
 npm run check:wasm    # site/map.wasm matches its source in wasm/
-npm run test:wasm     # the drawing kernel against the original JavaScript, byte for byte
+npm run test:wasm     # the drawing kernel: overlapping circles against the original JavaScript, and random frames
 npm test              # sweep.js: every contest × metric × shape × rings × color × granularity, single states; screenshots → build/sweep/
 npm run test:pan      # pantest.js: pan/zoom frame times, cursor, context-menu suppression
 npm run test:export   # exptest.js: PNG export and download
