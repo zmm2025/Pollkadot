@@ -1,5 +1,5 @@
 Package {
     name: "map"
     version: "0.1.0"
-    ffi: Ffi { symbols: ["bounds", "fill_shapes", "lay", "trace_lines", "ink", "fill_circles", "trace_circles", "blend_add", "blend_pixels", "blend_over"] }
+    ffi: Ffi { symbols: ["bounds", "fill_shapes", "solid", "lay", "trace_lines", "ink", "fill_circles", "trace_circles", "blend_add", "blend_pixels", "blend_over"] }
 }

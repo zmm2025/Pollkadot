@@ -6,13 +6,12 @@ pub fn c_bounds(pts: [f32], start: [u32], mut out: [f32]) { bounds(pts, start, m
 @export("fill_shapes")
 pub fn c_fill_shapes(
     e: f32, k: f32, x: f32, y: f32, a: [f32], b: [f32], ba: [f32], bb: [f32], rings: [u32], first: [u32], sign: [f32],
-    order: [u32], groups: [u32], color: [u32], alpha: [f32], most: f32, mut pick: [u16], mut count: [u32], sw: f32, seams: u32, mut pts: [f32], mut f: [f32], mut s: [f32],
-    mut touched: [u64], mut dst: [u32], w: u32, h: u32,
+    order: [u32], groups: [u32], color: [u32], alpha: [f32], most: f32, mut pick: [u16], mut count: [u32], sw: f32, seams: u32,
+    mut pts: [f32], mut f: [f32], mut s: [f32], mut touched: [u64], under: u32, mut dst: [u32], w: u32, h: u32,
 ) {
     fill_shapes(
         View { e: e, k: k, x: x, y: y }, a, b, ba, bb, rings, first, sign, order, groups, color, alpha, Thin { most: most }, mut pick,
-        mut count, sw, seams != 0, mut pts, mut f,
-        mut s, mut touched, mut dst, w, h,
+        mut count, sw, seams != 0, mut pts, mut f, mut s, mut touched, under, mut dst, w, h,
     )
 }
 
@@ -30,6 +29,9 @@ pub fn c_trace_lines(
 pub fn c_ink(mut s: [f32], mut touched: [u64], mut d: [u32], w: u32, sh: u32, color: u32, alpha: f32) {
     ink(mut s, mut touched, mut d, w, sh, color, alpha)
 }
+
+@export("solid")
+pub fn c_solid(mut d: [u32]) { solid(mut d) }
 
 @export("fill_circles")
 pub fn c_fill_circles(

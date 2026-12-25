@@ -66,8 +66,9 @@ pub fn Paint.over(p: Paint, mut d: [u32], i: u64, q: simd<u32, 4>) {
 }
 
 /// Paints 4 pixels, `q` / 256 opaque, leaving `clear` of each. Covers what was there only where there is no room beside it.
+/// `d` holds the picture as it looks over the background `under`, and in its opacity how much of a pixel is painted so far.
 @inline(always) @overflow(wrap)
-priv fn Paint.beside(p: Paint, mut d: [u32], i: u64, q: simd<u32, 4>, clear: simd<f32, 4>) {
+priv fn Paint.beside(p: Paint, mut d: [u32], i: u64, q: simd<u32, 4>, clear: simd<f32, 4>, under: Paint) {
     let m: simd<u32, 4> = std.simd.u32x4.splat(0x00ff00ff)
     let half: simd<u32, 4> = std.simd.u32x4.splat(0x00800080)
     let eight: simd<u32, 4> = std.simd.u32x4.splat(8)
@@ -76,8 +77,9 @@ priv fn Paint.beside(p: Paint, mut d: [u32], i: u64, q: simd<u32, 4>, clear: sim
     // rounded down, so that two parts never add up to more than a whole
     let left: simd<f32, 4> = std.simd.f32x4.min(clear / had, std.simd.f32x4.splat(1.0))
     let r: simd<u32, 4> = weights(left - std.simd.f32x4.splat(0.00195))
-    let rb: simd<u32, 4> = (((o & m) * r + p.rb * q + half) >> eight) & m
-    let ag: simd<u32, 4> = (((o >> eight) & m) * r + p.ag * q + half) & ~m
+    let u: simd<u32, 4> = std.simd.u32x4.splat(256) - q - r
+    let rb: simd<u32, 4> = (((o & m) * r + p.rb * q + under.rb * u + half) >> eight) & m
+    let ag: simd<u32, 4> = (((o >> eight) & m) * r + p.ag * q + under.ag * u + half) & ~m
     std.simd.u32x4.store_slice(rb | ag, mut d, i)
 }
 
@@ -122,7 +124,7 @@ pub fn resolve(mut f: [f32], mut s: [f32], mut d: [u32], touched: u64, sh: u32, 
 /// anything. So nothing shows through between two shapes that share an edge, as on a canvas that takes a few samples per
 /// pixel.
 @overflow(wrap)
-pub fn resolve_beside(mut f: [f32], mut d: [u32], touched: u64, sh: u32, paint: Paint) {
+pub fn resolve_beside(mut f: [f32], mut d: [u32], touched: u64, sh: u32, paint: Paint, under: Paint) {
     let one: simd<f32, 4> = std.simd.f32x4.splat(1.0)
     let zero: simd<f32, 4> = std.simd.f32x4.splat(0.0)
     let full: simd<u32, 4> = std.simd.u32x4.splat(256)
@@ -142,7 +144,7 @@ pub fn resolve_beside(mut f: [f32], mut d: [u32], touched: u64, sh: u32, paint: 
             let q: simd<u32, 4> = weights(one - clear)
             std.simd.f32x4.store_slice(zero, mut f, at)
             if std.simd.boolx4.all(q == full) { std.simd.u32x4.store_slice(paint.px, mut d, at) }
-            else { paint.beside(mut d, at, q, clear) }
+            else { paint.beside(mut d, at, q, clear, under) }
             at += 4
         }
     }
@@ -200,6 +202,15 @@ pub fn ink(mut s: [f32], mut touched: [u64], mut d: [u32], w: u32, sh: u32, colo
                 at += 4
             }
         }
+    }
+}
+
+/// Makes every pixel opaque.
+pub fn solid(mut d: [u32]) {
+    let i: u64 = 0
+    while i + 4 <= d.len() {
+        std.simd.u32x4.store_slice(std.simd.u32x4.load_slice(d, i) | std.simd.u32x4.splat(0xff000000), mut d, i)
+        i += 4
     }
 }
 

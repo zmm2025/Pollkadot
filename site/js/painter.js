@@ -65,10 +65,10 @@ export class Painter {
     return box;
   }
   // Which points of the lines between two kept layouts are needed at this scale: { most, pick, count } for the kernel, which
-  // fills it in. It moves lines by a tenth of a pixel at most, and starts over when the map grows past a power of two.
+  // fills it in. It moves lines by a fifth of a pixel at most, and starts over when the map grows past another half power of two.
   thin(a, b, starts, scale) {
     const key = ['thin', a.ref, b.ref, starts.ref].join('|'),
-      level = Math.ceil(Math.log2(scale));
+      level = Math.ceil(2 * Math.log2(scale)) / 2;
     let t = this.boxes.get(key);
     if (!t) {
       const s = this.in(starts);
@@ -79,7 +79,7 @@ export class Painter {
       t.level = level;
       t.count.a.fill(0);
     }
-    return [(0.1 / 2 ** level) ** 2, t.pick, t.count];
+    return [(0.2 / 2 ** level) ** 2, t.pick, t.count];
   }
   // Working memory for `width` x `h` pixels: every buffer is all zeros between frames.
   reserve(width, h) {
@@ -139,17 +139,23 @@ export class Painter {
       line = cut(this.buf.line, n),
       x = frame.x + PAD,
       y = frame.y + PAD - y0;
-    new Uint32Array(this.k.fn.memory.buffer, px.p, n).fill(frame.bg);
+    // Shapes that let nothing through where they touch need to know how much of a pixel is free. Right on the background, the
+    // picture's own opacity keeps track of that. Over something else, they get a layer.
+    const bare = frame.ops.length > 0 && frame.ops[0].op === 'shapes' && !frame.ops[0].seams,
+      under = frame.bg & 0xffffff;
+    new Uint32Array(this.k.fn.memory.buffer, px.p, n).fill(bare ? under : frame.bg);
     for (const op of frame.ops) {
       const view = [op.at ?? 0, frame.k, x, y];
       if (op.op === 'shapes') {
         const { a, b } = op,
-          layer = cut(this.buf.mix, n);
-        new Uint32Array(this.k.fn.memory.buffer, layer.p, n).fill(0);
+          direct = op.seams || (bare && op === frame.ops[0]),
+          layer = direct ? px : cut(this.buf.mix, n);
+        if (!direct) new Uint32Array(this.k.fn.memory.buffer, layer.p, n).fill(0);
         this.k.call('fill_shapes', ...view, this.in(a), this.in(b), this.box(a, op.starts), this.box(b, op.starts),
           this.in(op.rings), this.in(op.first), this.in(op.sign), this.in(op.order), this.in(op.groups), this.in(op.color), this.in(op.alpha), ...this.thin(a, b, op.rings, frame.k), op.stroke, op.seams ? 1 : 0,
-          this.points, this.buf.fill, this.buf.edge, rows, layer, width, height); // prettier-ignore
-        this.k.call('lay', layer, px);
+          this.points, this.buf.fill, this.buf.edge, rows, direct ? under : 0, layer, width, height); // prettier-ignore
+        if (!direct) this.k.call('lay', layer, px);
+        else if (!op.seams) this.k.call('solid', px);
       } else if (op.op === 'circles') {
         const c = this.in(op.c);
         this.k.call('fill_circles', ...view, c, c, this.in(op.color), this.in(op.alpha), this.buf.fill, this.buf.edge, rows, px, width, height); // prettier-ignore
